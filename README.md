@@ -51,7 +51,7 @@ Scenes can look static or incomplete. There is no Linux shader pipeline, SceneSc
 
 [GitHub Actions](https://github.com/webboyt/MacWallpaperEngine/actions/workflows/release.yml) builds each new first-parent commit pushed to `main` on a self-hosted Mac. A merge commit represents the merged branch. Each successful build gets a [GitHub Release](https://github.com/webboyt/MacWallpaperEngine/releases) tagged `main-<12-character commit ID>` with the ARM64 ZIP, matching GPL source archive and `SHA256SUMS`. Only the current `main` tip is marked latest. To retry the current tip, choose **Run workflow** on `main`. Existing releases are left unchanged.
 
-The build requires an online runner with the default `self-hosted` and `macOS` labels and a current Xcode toolchain. If a build stays queued, check **Settings → Actions → Runners** for availability and labels. GitHub-hosted Linux runners select commits and publish releases. Only the publishing job has repository write permission. Keep the Mac isolated from personal data and restrict it to trusted workflows; this release workflow does not run on pull requests.
+The build requires an online runner with the `self-hosted`, `macOS`, and `ARM64` labels and a current Xcode toolchain. If a build stays queued, check **Settings → Actions → Runners** for availability and labels. GitHub-hosted Linux runners select commits and publish releases. Only the publishing job has repository write permission. Keep the Mac isolated from personal data and restrict it to trusted workflows; this release workflow does not run on pull requests.
 
 ### Local builds
 
