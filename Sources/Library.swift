@@ -221,6 +221,7 @@ private struct Cover: View {
 
 struct LibraryView: View {
   @ObservedObject var library: Library
+  let settingsMenu: NSMenu
   let apply: (URL) -> Void
   let stop: () -> Void
   @State private var query = ""
@@ -264,6 +265,13 @@ struct LibraryView: View {
         } label: {
           Label("Add Folder…", systemImage: "folder.badge.plus")
         }
+        Button {
+          settingsMenu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        } label: {
+          Image(systemName: "gearshape")
+        }
+        .accessibilityLabel("App Settings")
+        .help("App settings and menu bar icon")
       }
       HStack(spacing: 20) {
         Picker("Filter", selection: $filter) {

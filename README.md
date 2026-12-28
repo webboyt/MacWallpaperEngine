@@ -14,6 +14,8 @@ The library scans Steam’s default `431960` folder. Use **Add Folder…** for a
 
 Search by title, tag or folder ID, filter by wallpaper type, or click a heart to save a favorite. Thumbnails use project previews or a video frame when available. Browsing does not run web projects.
 
+Choose **Hide Menu Bar Icon** to hide the icon while your wallpaper keeps playing. The app remembers this setting across launches. To restore it, reopen **MacWallpaperEngine.app** in Finder or Spotlight, then click the gear in the library and choose **Show Menu Bar Icon**. The gear also gives access to all other menu commands while the icon is hidden.
+
 Use **Open Wallpaper…** to switch, **Stop Wallpaper** to clear the selection, or **Quit** to exit and remember the selection for next launch. Keep the original files in place.
 
 Choose **Launch at Login** in the menu bar to start the app and restore your wallpaper when you sign in. Approve it in System Settings if prompted. A checkmark means it’s enabled. Choose it again to turn it off. With no wallpaper selected, the app starts quietly in the menu bar.
