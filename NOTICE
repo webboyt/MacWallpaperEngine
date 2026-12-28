@@ -35,6 +35,8 @@ On 2026-12-28 the port corrected additive particle compositing and bounded
 the size of elongated particle sprites.
 On 2026-12-28 the port stopped drawing refraction masks as particles and
 added a streak fallback for falling rain with missing textures.
+On 2026-12-28 the port improved falling rain visibility and reduced the
+strength, range and frequency of pointer ripples on water.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

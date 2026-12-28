@@ -105,7 +105,20 @@ struct ParticleGroup {
   }
 
   private static let dot = glow(width: 32)
-  private static let streak = glow(width: 4)
+  // A bright leading edge with a continuous fading tail, in top-to-bottom image order.
+  private static let streak: CGImage? = {
+    let width = 4
+    let height = 80
+    var pixels = Data()
+    for row in 0..<height {
+      let t = Double(row) / Double(height - 1)
+      let opacity = min(1, t * 1.6, (1 - t) * 16)
+      for edge in [0.25, 1.0, 1.0, 0.25] {
+        pixels.append(contentsOf: [255, 255, 255, UInt8(255 * opacity * edge)])
+      }
+    }
+    return try? Texture.image(pixels, format: 0, width: width, height: height)
+  }()
 
   @MainActor
   func render(
@@ -169,7 +182,9 @@ struct ParticleGroup {
       let minimum = vector(setting("velocityrandom")["min"], maximum)
       let vx = (maximum[0] + minimum[0]) / 2
       let vy = (maximum[1] + minimum[1]) / 2
-      let speed = factor * number(override["speed"], 1, 0...10)
+      let falling = sprite == nil && trail != nil && vy < -abs(vx)
+      let verticalScale = min(10, abs(zoom[1])) * scale
+      let speed = (falling ? verticalScale : factor) * number(override["speed"], 1, 0...10)
       cell.velocity = min(10000, hypot(vx, vy) * speed)
       cell.velocityRange = min(
         5000, hypot(maximum[0] - minimum[0], maximum[1] - minimum[1]) * speed / 2)
@@ -179,10 +194,14 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      if sprite == nil, let trail, abs(vy) > abs(vx), let streak = Self.streak {
+      if falling, let trail, let streak = Self.streak {
+        // The authored exposure can be much shorter than a display frame.
+        let exposure = number(trail["length"], 0.005, 1.0 / 55...1)
         let length = min(
-          number(trail["maxlength"], 100, 1...512),
-          cell.velocity * number(trail["length"], 0.005, 0...1))
+          number(trail["maxlength"], 100, 1...512) * scale, cell.velocity * exposure)
+        layer.emitterSize.height = min(16384, abs(extent[1]) * 2 * verticalScale)
+        cell.color = color.copy(alpha: min(0.85, alpha * 1.65))
+        cell.alphaSpeed = -Float(alpha * 0.4 / lifetime)
         cell.contents = streak
         cell.scale = min(max(width, length), 64) / CGFloat(streak.height)
       } else {

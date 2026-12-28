@@ -110,6 +110,7 @@ private let effectSource = """
     float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());
     float light = 1.0f;
     float3 glow = float3(0);
+    float2 ripple = float2(0);
     for (int i = int(frame.y) - 1; i >= 0; --i) {
       float4 a = params[i*5], b = params[i*5+1], c = params[i*5+2], d = params[i*5+3];
       float audio = saturate(frame.w * params[i*5+4].x);
@@ -182,15 +183,21 @@ private let effectSource = """
           warped += amp*0.045f*sin(uv.yx*18+t+cos(uv.xy*11-t));
           break;
       }
-      if (int(a.x) <= \(SceneEffect.Kind.flow.rawValue) && touch.z < 1.2f) {
+      if (int(a.x) <= \(SceneEffect.Kind.flow.rawValue) && touch.z < 0.65f) {
         float2 delta = (uv-touch.xy)*float2(frame.z,1);
-        float r = length(delta), wave = r-touch.z*0.27f;
-        float activity = int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0 ? saturate(length(map*2-1)*8) : 1;
-        warped += activity*delta/max(r,0.001f)*sin(wave*140)*exp(-wave*wave*360)*(1-touch.z/1.2f)*0.013f;
+        float r = length(delta), wave = r-touch.z*0.16f;
+        float2 origin = a.w > 0 ? masks[i].sample(linearSampler,touch.xy).rg : float2(1);
+        float activity = origin.r;
+        if (int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0)
+          activity = saturate(length(origin*2-1)*8)*saturate(length(map*2-1)*8);
+        float2 offset = delta/max(r,0.001f)/float2(frame.z,1);
+        offset *= activity*weight*sin(wave*180)*exp(-wave*wave*1400)*(1-touch.z/0.65f)*0.0018f;
+        // Overlapping water passes should not multiply the pointer displacement.
+        if (dot(offset,offset) > dot(ripple,ripple)) ripple = offset;
       }
       uv = mix(uv, warped, weight);
     }
-    float4 color = src.sample(linearSampler, uv);
+    float4 color = src.sample(linearSampler, uv+ripple);
     dst.write(float4(clamp(color.rgb*light+glow*color.a,0.0f,color.a),color.a),p);
   }
   """
@@ -384,13 +391,19 @@ final class EffectSurface {
     guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevel != level)
     else { return }
     let time = Float(CACurrentMediaTime() - start)
-    if stack.interactive, let mouse, mouse != lastMouse, time - ripple.z >= 0.12 {
-      let p = surface.convert(mouse, from: root)
-      if let uv = Desktop.normalized(p, in: surface.bounds) {
-        ripple = SIMD4(Float(uv.x), Float(1 - uv.y), time, 0)
+    if stack.interactive {
+      if let mouse, let previous = lastMouse {
+        if time - ripple.z >= 0.3, hypot(mouse.x - previous.x, mouse.y - previous.y) >= 8 {
+          let p = surface.convert(mouse, from: root)
+          if let uv = Desktop.normalized(p, in: surface.bounds) {
+            ripple = SIMD4(Float(uv.x), Float(1 - uv.y), time, 0)
+          }
+          lastMouse = mouse
+        }
+      } else {
+        lastMouse = mouse
       }
     }
-    lastMouse = mouse
     let touch = SIMD4(ripple.x, ripple.y, time - ripple.z, 0)
     busy = true
     let source = DrawableSource(surface)

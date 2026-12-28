@@ -116,13 +116,19 @@ private func testRain(_ assets: Assets) throws {
   let rain: JSON = [
     "emitter": [["name": "sphererandom", "rate": 400]], "maxcount": 100,
     "renderer": [["name": "spritetrail", "length": 0.005]],
-    "initializer": [["name": "velocityrandom", "max": "0 -3000 0"]],
+    "initializer": [
+      ["name": "velocityrandom", "max": "0 -3000 0"],
+      ["name": "alpharandom", "max": 0.3],
+    ],
   ]
   try JSONSerialization.data(withJSONObject: rain).write(
     to: assets.root.appendingPathComponent("rain.json"))
   let objects: [JSON] = [
     ["image": "models/test.json"], ["particle": "splash.json"],
-    ["particle": "rain.json", "instanceoverride": ["count": 0.25, "colorn": "1 0 0.8"]],
+    [
+      "particle": "rain.json", "scale": "1.808 1 1",
+      "instanceoverride": ["count": 0.25, "colorn": "1 0 0.8"],
+    ],
   ]
   let description: JSON = ["objects": objects]
   let report = Compatibility.analyze(description, assets)
@@ -135,7 +141,12 @@ private func testRain(_ assets: Assets) throws {
   let emitter = desktop.window.contentView!.layer!.sublayers!.last as! CAEmitterLayer
   let cell = emitter.emitterCells![0]
   let sprite = cell.contents as! CGImage
-  precondition(sprite.height > sprite.width && cell.birthRate == 25)
+  precondition(sprite.height >= 16 * sprite.width && cell.birthRate == 25)
+  let scale = max(
+    NSScreen.main!.frame.width / scene.size.width, NSScreen.main!.frame.height / scene.size.height)
+  precondition(abs(cell.velocity - min(10000, 3000 * scale)) < 0.1)
+  precondition(CGFloat(sprite.height) * cell.scale >= min(50 * scale, 64))
+  precondition((cell.color?.alpha ?? 0) + CGFloat(cell.alphaSpeed * cell.lifetime) > 0.35)
   precondition(cell.color?.components?[1] == 0)
   print("Refractive mask exclusion, rain streaks, tint and count passed")
 }

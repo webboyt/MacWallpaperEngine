@@ -83,6 +83,10 @@ func testEffects(_ assets: Assets) throws {
     if stack.interactive {
       let touched = try render(stack, 0.37, 0.35)
       precondition(touched != second, name)
+      let settled = try render(stack, 0.37, 0.7)
+      precondition(settled == second, name)
+      let peak = zip(touched, second).map { abs(Int($0) - Int($1)) }.max()!
+      precondition(peak <= 32, "Pointer distortion too strong for \(name): \(peak)")
     }
   }
   let mask = assets.root.appendingPathComponent("materials/masks/test.tex")
@@ -91,6 +95,15 @@ func testEffects(_ assets: Assets) throws {
   let header = Data("TEXV0005\0TEXI0001\0".utf8) + words([9, 0, 2, 1, 2, 1, 0])
   let body = Data("TEXB0001\0".utf8) + words([1, 1, 2, 1, 2]) + Data([0, 255])
   try (header + body).write(to: mask)
+  let water: JSON = [
+    "file": "effects/waterripple/effect.json",
+    "passes": [["textures": ["masks/test"], "constantshadervalues": ["strength": 0]]],
+  ]
+  let single = EffectStack(["effects": [water]], image: source, assets: assets)!
+  let double = EffectStack(["effects": [water, water]], image: source, assets: assets)!
+  let oneRipple = try render(single, 0, 0.1)
+  let twoRipples = try render(double, 0, 0.1)
+  precondition(oneRipple == twoRipples)
   let masked: JSON = [
     "file": "effects/swing/effect.json", "passes": [["textures": ["masks/test"]]],
   ]
