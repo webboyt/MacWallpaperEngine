@@ -81,6 +81,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+      - name: Remove build files from the self-hosted Mac
+        # Also clean up after failed or cancelled builds.
+        if: always()
+        run: rm -rf ./build ./.build
 
   publish:
     needs: [commits, build]
