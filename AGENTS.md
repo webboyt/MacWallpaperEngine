@@ -38,7 +38,7 @@ Keep UI and window lifecycle on the main actor. Do expensive loading, indexing a
 - Video uses muted `AVQueuePlayer`/`AVPlayerLooper` with aspect fill. H.264 MP4 is the safest test. Format support follows AVFoundation.
 - Web uses a nonpersistent `WKWebView`, project-scoped local read access and default `applyUserProperties` values. Web content can execute JavaScript and contact remote servers. Browsing thumbnails must never execute projects. Keep Steam login storage isolated from wallpapers.
 - Scene support is experimental. Only the base texture of the first material pass is drawn. Missing features include the upstream shader/effects pipeline, SceneScript, particles, puppets, text, 3D, embedded video textures, audio reactivity and commercial shared assets. A skipped-object count does not capture every omitted effect. Preserve useful errors for scenes with no drawable layers.
-- `UserDefaults` keys: `lastWallpaper`, `favorites`, `libraryFolders`, `subscriptions`, `subscriptionSync`. Quit preserves the last selection; Stop clears it. `SMAppService.mainApp` controls opt-in Launch at Login. Do not change the user's login settings during tests.
+- `UserDefaults` keys: `lastWallpaper`, `favorites`, `libraryFolders`, `subscriptions`, `subscriptionSync`, `hideMenuBarIcon`. Quit preserves the last selection; Stop clears it. Keep the library gear menu and Finder reopen handler available so users can restore a hidden menu bar icon. `SMAppService.mainApp` controls opt-in Launch at Login. Do not change the user's login settings during tests.
 
 ## Steam integration
 

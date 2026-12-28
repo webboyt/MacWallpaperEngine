@@ -203,7 +203,29 @@ try MainActor.assumeIsolated {
   print("WebKit subscription extraction, pagination and missing wallpaper matching passed")
   let library = Library()
   library.items = catalog.items + mixed.items
-  let gallery = NSHostingView(rootView: LibraryView(library: library, apply: { _ in }, stop: {}))
+  let suite = "MenuVisibilityTest.\(UUID().uuidString)"
+  let preferences = UserDefaults(suiteName: suite)!
+  defer { preferences.removePersistentDomain(forName: suite) }
+  let controller = App(defaults: preferences)
+  controller.configureMenu()
+  let menu = controller.settingsMenu
+  controller.menuNeedsUpdate(menu)
+  precondition(controller.status.isVisible)
+  let visibilityIndex = menu.indexOfItem(withTitle: "Hide Menu Bar Icon")
+  precondition(visibilityIndex >= 0)
+  menu.performActionForItem(at: visibilityIndex)
+  precondition(!controller.status.isVisible && preferences.bool(forKey: "hideMenuBarIcon"))
+  let reopened = App(defaults: preferences)
+  precondition(!reopened.status.isVisible)
+  controller.menuNeedsUpdate(menu)
+  precondition(menu.item(at: visibilityIndex)?.title == "Show Menu Bar Icon")
+  menu.performActionForItem(at: visibilityIndex)
+  precondition(controller.status.isVisible && !preferences.bool(forKey: "hideMenuBarIcon"))
+  NSStatusBar.system.removeStatusItem(controller.status)
+  NSStatusBar.system.removeStatusItem(reopened.status)
+  print("Menu bar visibility, persistence and restoration passed")
+  let gallery = NSHostingView(
+    rootView: LibraryView(library: library, settingsMenu: menu, apply: { _ in }, stop: {}))
   gallery.frame = NSRect(x: 0, y: 0, width: 960, height: 660)
   gallery.layoutSubtreeIfNeeded()
   print("Library discovery, filtering and SwiftUI layout passed")

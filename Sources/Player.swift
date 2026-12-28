@@ -92,6 +92,9 @@ final class Desktop {
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+  let settingsMenu = NSMenu()
+  private let visibilityItem = NSMenuItem(
+    title: "Hide Menu Bar Icon", action: #selector(toggleMenuBarIcon), keyEquivalent: "")
   let label = NSMenuItem()
   let library = Library()
   private var libraryWindow: NSWindow?
@@ -101,10 +104,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var project: Project?
   var loading: Task<Void, Never>?
   private let loader = DispatchQueue(label: "local.macwallpaperengine.load", qos: .userInitiated)
-  let defaults = UserDefaults.standard
+  let defaults: UserDefaults
   let demo = Bundle.main.url(forResource: "Aurora", withExtension: "html")
 
-  func applicationDidFinishLaunching(_ notification: Notification) {
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    super.init()
+    status.isVisible = !defaults.bool(forKey: "hideMenuBarIcon")
+  }
+
+  func configureMenu() {
     if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
       let image = NSImage(contentsOf: icon)
     {
@@ -117,7 +126,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         systemSymbolName: "photo.on.rectangle", accessibilityDescription: nil)
     }
     status.button?.setAccessibilityLabel("Mac Wallpaper Engine")
-    let menu = NSMenu()
+    let menu = settingsMenu
     menu.delegate = self
     status.menu = menu
     label.title = "No wallpaper"
@@ -133,9 +142,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(.separator())
     loginItem.target = self
     menu.addItem(loginItem)
+    visibilityItem.target = self
+    menu.addItem(visibilityItem)
     menu.addItem(.separator())
     action("License & Source…", #selector(showLicense))
     action("Quit Mac Wallpaper Engine", #selector(quit), "q")
+  }
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    configureMenu()
     if let arg = CommandLine.arguments.dropFirst().first, !arg.hasPrefix("-") {
       if arg.allSatisfy(\.isNumber) {
         let paths = Workshop.roots.map { $0.appendingPathComponent(arg) }
@@ -188,7 +203,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func browse() {
     if libraryWindow == nil {
       let view = LibraryView(
-        library: library, apply: { [weak self] in self?.open($0) },
+        library: library, settingsMenu: settingsMenu, apply: { [weak self] in self?.open($0) },
         stop: { [weak self] in self?.stop() })
       let window = NSWindow(contentViewController: NSHostingController(rootView: view))
       window.title = "Mac Wallpaper Engine"
@@ -201,10 +216,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     library.reload()
     NSApp.activate(ignoringOtherApps: true)
+    if libraryWindow?.isMiniaturized == true { libraryWindow?.deminiaturize(nil) }
     libraryWindow?.makeKeyAndOrderFront(nil)
   }
 
+  @objc private func toggleMenuBarIcon() {
+    status.isVisible.toggle()
+    defaults.set(!status.isVisible, forKey: "hideMenuBarIcon")
+  }
+
   func menuNeedsUpdate(_ menu: NSMenu) {
+    visibilityItem.title = status.isVisible ? "Hide Menu Bar Icon" : "Show Menu Bar Icon"
+    visibilityItem.toolTip =
+      status.isVisible
+      ? "Reopen Mac Wallpaper Engine in Finder and use the library’s gear menu to restore the icon."
+      : nil
     let state = SMAppService.mainApp.status
     loginItem.state = state == .enabled ? .on : .off
     loginItem.title =
