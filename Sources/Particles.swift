@@ -23,6 +23,7 @@ struct ParticleGroup {
   let pointerIDs: Set<Int>
   let sprite: CGImage?
   let additive: Bool
+  let requiresRefraction: Bool
 
   // Additive textures often store light intensity in RGB with an opaque black
   // background. Keep premultiplied RGB intact while removing unused coverage.
@@ -61,15 +62,15 @@ struct ParticleGroup {
       })
     settings = data
     self.object = object
-    let pass: JSON? =
-      preview
-      ? nil
-      : (data["material"] as? String).flatMap { material in
-        let definition = try? json(assets.read(material, limit: 1 << 20))
-        return (definition?["passes"] as? [JSON])?.first
-      }
+    let pass = (data["material"] as? String).flatMap { material in
+      let definition = try? json(assets.read(material, limit: 1 << 20))
+      return (definition?["passes"] as? [JSON])?.first
+    }
     additive = (pass?["blending"] as? String)?.lowercased() == "additive"
-    if let texture = (pass?["textures"] as? [Any])?.first as? String,
+    // The first texture of a refractive pass is a coverage mask, never a color sprite.
+    requiresRefraction = number((pass?["combos"] as? JSON)?["REFRACT"], 0) != 0
+    guard preview || !requiresRefraction else { return nil }
+    if !preview, let texture = (pass?["textures"] as? [Any])?.first as? String,
       let image = try? Texture(assets.read("materials/\(texture).tex", limit: 8 << 20)).images
         .first,
       image.width <= 1024, image.height <= 1024
@@ -84,11 +85,11 @@ struct ParticleGroup {
     pointerIDs.contains(emitter["controlpoint"] as? Int ?? 0)
   }
 
-  private static let glow: CGImage? = {
+  private static func glow(width: Int) -> CGImage? {
     let space = CGColorSpaceCreateDeviceRGB()
     guard
       let ctx = CGContext(
-        data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+        data: nil, width: width, height: 32, bitsPerComponent: 8, bytesPerRow: width * 4,
         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
       let gradient = CGGradient(
         colorsSpace: space,
@@ -96,11 +97,15 @@ struct ParticleGroup {
           CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0),
         ] as CFArray, locations: nil)
     else { return nil }
+    ctx.scaleBy(x: CGFloat(width) / 32, y: 1)
     ctx.drawRadialGradient(
       gradient, startCenter: CGPoint(x: 16, y: 16), startRadius: 1,
       endCenter: CGPoint(x: 16, y: 16), endRadius: 16, options: [])
     return ctx.makeImage()
-  }()
+  }
+
+  private static let dot = glow(width: 32)
+  private static let streak = glow(width: 4)
 
   @MainActor
   func render(
@@ -121,8 +126,9 @@ struct ParticleGroup {
     let radius = number(setting("sizerandom")["max"], 12, 1...4096)
     let alpha =
       number(setting("alpharandom")["max"], 0.8, 0...1) * number(override["alpha"], 1, 0...1)
-    let color = sceneColor(override["color"] ?? setting("colorrandom")["max"], alpha: alpha)
-    let image = sprite ?? Self.glow
+    let color = sceneColor(
+      override["colorn"] ?? override["color"] ?? setting("colorrandom")["max"], alpha: alpha)
+    let trail = (settings["renderer"] as? [JSON])?.first { $0["name"] as? String == "spritetrail" }
     for spec in emitters where remaining > 0 {
       let linked = tracks(spec)
       let layer = CAEmitterLayer()
@@ -145,11 +151,15 @@ struct ParticleGroup {
         width: min(16384, abs(extent[0]) * 2 * factor),
         height: min(16384, abs(extent[1]) * 2 * factor))
       let cell = CAEmitterCell()
-      cell.contents = image
       cell.color = color
       cell.lifetime = Float(lifetime)
       cell.alphaSpeed = -Float(alpha / lifetime)
-      let count = min(remaining, Int(number(settings["maxcount"], 128, 1...512)))
+      let count = min(
+        remaining,
+        Int(
+          number(settings["maxcount"], 128, 1...512)
+            * number(override["count"], 1, 0...4)))
+      guard count > 0 else { continue }
       let rate = min(
         CGFloat(count) / lifetime,
         number(spec["rate"], 30, 0...512) * number(override["rate"], 1, 0...10))
@@ -169,8 +179,18 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      let longestEdge = max(image?.width ?? 32, image?.height ?? 32)
-      cell.scale = min(width / CGFloat(image?.width ?? 32), 512 / CGFloat(longestEdge))
+      if sprite == nil, let trail, abs(vy) > abs(vx), let streak = Self.streak {
+        let length = min(
+          number(trail["maxlength"], 100, 1...512),
+          cell.velocity * number(trail["length"], 0.005, 0...1))
+        cell.contents = streak
+        cell.scale = min(max(width, length), 64) / CGFloat(streak.height)
+      } else {
+        let image = sprite ?? Self.dot
+        cell.contents = image
+        let longestEdge = max(image?.width ?? 32, image?.height ?? 32)
+        cell.scale = min(width / CGFloat(image?.width ?? 32), 512 / CGFloat(longestEdge))
+      }
       cell.scaleRange = cell.scale * 0.25
       layer.emitterCells = [cell]
       if linked {

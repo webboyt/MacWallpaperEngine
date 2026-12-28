@@ -91,6 +91,10 @@ struct Compatibility {
       if !(object["image"] is String),
         let group = ParticleGroup(object, assets: assets, preview: true)
       {
+        if group.requiresRefraction {
+          missing.insert("Particle refraction (skipped)")
+          continue
+        }
         hasOverlay = true
         supported.insert(
           group.emitters.contains(where: group.tracks)

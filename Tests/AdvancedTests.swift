@@ -44,6 +44,7 @@ func puppetFixture() -> Data {
 @MainActor
 func testParticles(_ assets: Assets) throws {
   try testParticleBlending(assets)
+  try testRain(assets)
   let particle: JSON = [
     "emitter": [["name": "sphererandom", "rate": 30]],
     "controlpoint": [["id": 0, "flags": 1]], "maxcount": 12,
@@ -104,4 +105,37 @@ private func testParticleBlending(_ assets: Assets) throws {
     precondition((emitter.compositingFilter != nil) == (blend == "additive"))
   }
   print("Additive particle transparency and translucent sprite preservation passed")
+}
+
+@MainActor
+private func testRain(_ assets: Assets) throws {
+  let mask = #"{"passes":[{"combos":{"REFRACT":1},"textures":["ray","normal"]}]}"#
+  try Data(mask.utf8).write(to: assets.root.appendingPathComponent("materials/drop.json"))
+  let splatter = #"{"material":"materials/drop.json","emitter":[{"name":"boxrandom","rate":100}]}"#
+  try Data(splatter.utf8).write(to: assets.root.appendingPathComponent("splash.json"))
+  let rain: JSON = [
+    "emitter": [["name": "sphererandom", "rate": 400]], "maxcount": 100,
+    "renderer": [["name": "spritetrail", "length": 0.005]],
+    "initializer": [["name": "velocityrandom", "max": "0 -3000 0"]],
+  ]
+  try JSONSerialization.data(withJSONObject: rain).write(
+    to: assets.root.appendingPathComponent("rain.json"))
+  let objects: [JSON] = [
+    ["image": "models/test.json"], ["particle": "splash.json"],
+    ["particle": "rain.json", "instanceoverride": ["count": 0.25, "colorn": "1 0 0.8"]],
+  ]
+  let description: JSON = ["objects": objects]
+  let report = Compatibility.analyze(description, assets)
+  precondition(
+    report.status == .partial && report.missing.contains("Particle refraction (skipped)"))
+  let scene = try Scene(description, assets)
+  precondition(scene.skipped == 1 && scene.particles[1]?.count == 1)
+  let desktop = Desktop(NSScreen.main!, .scene(scene), show: false)
+  defer { desktop.close() }
+  let emitter = desktop.window.contentView!.layer!.sublayers!.last as! CAEmitterLayer
+  let cell = emitter.emitterCells![0]
+  let sprite = cell.contents as! CGImage
+  precondition(sprite.height > sprite.width && cell.birthRate == 25)
+  precondition(cell.color?.components?[1] == 0)
+  print("Refractive mask exclusion, rain streaks, tint and count passed")
 }

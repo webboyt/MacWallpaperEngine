@@ -130,8 +130,14 @@ func testEffects(_ assets: Assets) throws {
   for path in CommandLine.arguments.dropFirst() {
     let folder = URL(fileURLWithPath: path)
     let local = try Assets(folder)
-    let scene = try Scene(json(local.read("scene.json")), local)
+    let description = try json(local.read("scene.json"))
+    let scene = try Scene(description, local)
     let groups = scene.particles.values.flatMap { $0 }
+    let report = Compatibility.analyze(description, local)
+    if report.missing.contains("Particle refraction (skipped)") {
+      precondition(!groups.contains(where: \.requiresRefraction) && scene.skipped > 0)
+      print("Refractive particle masks excluded from \(folder.lastPathComponent)")
+    }
     let trails = groups.filter { $0.emitters.contains(where: $0.tracks) }
     for group in groups where group.additive {
       guard let sprite = group.sprite, let data = sprite.dataProvider?.data else { continue }
