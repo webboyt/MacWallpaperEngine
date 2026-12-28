@@ -21,6 +21,8 @@ On 2026-12-28 the License & Source dialog gained a GitHub link and the
 separate button for bundled source and notices was removed.
 On 2026-12-28 the port added a persistent menu bar icon visibility setting
 and a library menu for accessing the app while the icon is hidden.
+On 2026-12-28 the port added automatic wallpaper restart after system
+or display wake.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.
