@@ -24,6 +24,7 @@ struct ParticleGroup {
   let sprite: CGImage?
   let additive: Bool
   let requiresRefraction: Bool
+  let downpour: Bool
 
   // Additive textures often store light intensity in RGB with an opaque black
   // background. Keep premultiplied RGB intact while removing unused coverage.
@@ -70,7 +71,9 @@ struct ParticleGroup {
     // The first texture of a refractive pass is a coverage mask, never a color sprite.
     requiresRefraction = number((pass?["combos"] as? JSON)?["REFRACT"], 0) != 0
     guard preview || !requiresRefraction else { return nil }
-    if !preview, let texture = (pass?["textures"] as? [Any])?.first as? String,
+    let texture = (pass?["textures"] as? [Any])?.first as? String
+    downpour = texture?.lowercased() == "particle/nature/rain1"
+    if !preview, let texture,
       let image = try? Texture(assets.read("materials/\(texture).tex", limit: 8 << 20)).images
         .first,
       image.width <= 1024, image.height <= 1024
@@ -118,6 +121,26 @@ struct ParticleGroup {
       }
     }
     return try? Texture.image(pixels, format: 0, width: width, height: height)
+  }()
+
+  // The shared downpour sprite represents many drops per particle. Vary their
+  // spacing and length without multiplying the emitter's particle budget.
+  private static let shower: CGImage? = {
+    guard let streak,
+      let ctx = CGContext(
+        data: nil, width: 320, height: 512, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    var rng = SystemRandomNumberGenerator()
+    for i in 0..<28 {
+      let height = CGFloat.random(in: 80...210, using: &rng)
+      let x = CGFloat(i * 11) + CGFloat.random(in: 2...10, using: &rng)
+      let y = CGFloat.random(in: 0...(512 - height), using: &rng)
+      ctx.setAlpha(CGFloat.random(in: 0.35...0.9, using: &rng))
+      ctx.draw(streak, in: CGRect(x: x, y: y, width: 2, height: height))
+    }
+    return ctx.makeImage()
   }()
 
   @MainActor
@@ -182,7 +205,7 @@ struct ParticleGroup {
       let minimum = vector(setting("velocityrandom")["min"], maximum)
       let vx = (maximum[0] + minimum[0]) / 2
       let vy = (maximum[1] + minimum[1]) / 2
-      let falling = sprite == nil && trail != nil && vy < -abs(vx)
+      let falling = sprite == nil && (trail != nil || downpour) && vy < -abs(vx)
       let verticalScale = min(10, abs(zoom[1])) * scale
       let speed = (falling ? verticalScale : factor) * number(override["speed"], 1, 0...10)
       cell.velocity = min(10000, hypot(vx, vy) * speed)
@@ -194,7 +217,16 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      if falling, let trail, let streak = Self.streak {
+      if falling, downpour, !linked, let shower = Self.shower {
+        // Rotate the emission line and drops together so streaks follow their motion.
+        layer.setAffineTransform(CGAffineTransform(rotationAngle: cell.emissionLongitude + .pi / 2))
+        layer.emitterShape = .line
+        cell.emissionLongitude = -.pi / 2
+        cell.emissionRange = 0
+        cell.contents = shower
+        cell.scale = min(1.5, verticalScale * number(override["size"], 1, 0...10))
+        cell.alphaSpeed = 0
+      } else if falling, let trail, let streak = Self.streak {
         // The authored exposure can be much shorter than a display frame.
         let exposure = number(trail["length"], 0.005, 1.0 / 55...1)
         let length = min(

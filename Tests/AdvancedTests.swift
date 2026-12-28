@@ -148,5 +148,37 @@ private func testRain(_ assets: Assets) throws {
   precondition(CGFloat(sprite.height) * cell.scale >= min(50 * scale, 64))
   precondition((cell.color?.alpha ?? 0) + CGFloat(cell.alphaSpeed * cell.lifetime) > 0.35)
   precondition(cell.color?.components?[1] == 0)
+  let material = #"{"passes":[{"blending":"additive","textures":["particle/nature/rain1"]}]}"#
+  try Data(material.utf8).write(to: assets.root.appendingPathComponent("materials/shower.json"))
+  let shower: JSON = [
+    "material": "materials/shower.json",
+    "emitter": [
+      [
+        "name": "sphererandom", "origin": "0 1200 0", "directions": "1 0 0", "distancemax": 800,
+        "rate": 100,
+      ]
+    ],
+    "initializer": [
+      ["name": "velocityrandom", "max": "-40 -3500 0", "min": "-50 -5000 0"],
+      ["name": "lifetimerandom", "max": 0.5],
+    ],
+    "renderer": [["name": "sprite"]], "maxcount": 64,
+  ]
+  try JSONSerialization.data(withJSONObject: shower).write(
+    to: assets.root.appendingPathComponent("downpour.json"))
+  let group = ParticleGroup(
+    ["particle": "downpour.json", "scale": "0.714 1 1", "angles": "0 0 -0.174"], assets: assets)!
+  let root = CALayer()
+  root.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+  var trails = [CAEmitterLayer]()
+  var remaining = 128
+  group.render(in: root, size: root.bounds.size, scale: 1, trails: &trails, remaining: &remaining)
+  let layer = root.sublayers!.first as! CAEmitterLayer
+  let drops = layer.emitterCells![0]
+  let image = drops.contents as! CGImage
+  precondition(image.height > image.width && layer.emitterShape == .line)
+  precondition(layer.affineTransform().b < -0.15 && remaining == 78)
+  precondition(
+    drops.velocity * CGFloat(drops.lifetime) > layer.emitterPosition.y && drops.alphaSpeed == 0)
   print("Refractive mask exclusion, rain streaks, tint and count passed")
 }
