@@ -87,8 +87,20 @@ struct Compatibility {
       if let animations = object["animationlayers"] as? [Any], !animations.isEmpty {
         missing.insert("Animation layers")
       }
+      var count = 0
       for effect in object["effects"] as? [JSON] ?? [] {
         if value(effect["visible"]) as? Bool == false { continue }
+        if let known = SceneEffect(effect), object["image"] != nil {
+          count += 1
+          if count > SceneEffect.limit {
+            missing.insert("More than \(SceneEffect.limit) effects on one layer")
+          } else if let mask = known.mask, (try? assets.contains(mask)) != true {
+            missing.insert("Missing mask: \(known.name)")
+          } else {
+            supported.insert("Metal approximation: \(known.name)")
+          }
+          continue
+        }
         let path = effect["file"] as? String ?? effect["name"] as? String ?? "unnamed"
         missing.insert("Effect: \(path.prefix(100))")
       }
@@ -125,14 +137,17 @@ struct Compatibility {
     } else {
       missing.insert("No usable image layers found")
     }
+    let approximate = supported.contains { $0.hasPrefix("Metal approximation:") }
     let status: Status =
       layers == 0
       ? (incomplete ? .unknown : .unsupported)
-      : !missing.isEmpty ? .partial : incomplete ? .unknown : .compatible
+      : !missing.isEmpty || approximate ? .partial : incomplete ? .unknown : .compatible
     let note =
-      status == .partial
-      ? "Missing effects or layers may leave this scene looking static."
-      : "Based on scene metadata. Texture decoding and final animation are unverified."
+      approximate
+      ? "Approximate effects on static image layers only. Sprite effects, scripts and original shader passes are unavailable."
+      : status == .partial
+        ? "Missing effects or layers may leave this scene looking static."
+        : "Based on scene metadata. Texture decoding and final animation are unverified."
     return Compatibility(
       status: status, supported: supported.sorted(), missing: missing.sorted(),
       note: note)

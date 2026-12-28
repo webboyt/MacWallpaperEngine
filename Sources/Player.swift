@@ -16,6 +16,7 @@ final class Desktop {
   var timer: Timer?
   var web: WKWebView?
   var moving: [(CALayer, CGPoint, CGPoint)] = []
+  private var surfaces = [EffectSurface]()
   private var lastPointer: CGPoint?
   private var sendingMove = false
   private let frame: CGRect
@@ -67,8 +68,8 @@ final class Desktop {
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
-      moving = scene.render(in: root)
-      if !moving.isEmpty { trackPointer() }
+      moving = scene.render(in: root, surfaces: &surfaces)
+      if !moving.isEmpty || !surfaces.isEmpty { trackPointer() }
     }
     if show { window.orderFrontRegardless() }
   }
@@ -86,6 +87,10 @@ final class Desktop {
 
   func updatePointer(_ mouse: CGPoint) {
     let point = Self.normalized(mouse, in: frame)
+    if !surfaces.isEmpty, let root = window.contentView?.layer {
+      let local = point.map { CGPoint(x: $0.x * frame.width, y: $0.y * frame.height) }
+      for surface in surfaces { surface.draw(mouse: local, root: root) }
+    }
     guard point != lastPointer else { return }
     if let web {
       guard timer?.isValid == true, window.ignoresMouseEvents else { return }
@@ -133,6 +138,8 @@ final class Desktop {
 
   func close() {
     timer?.invalidate()
+    for surface in surfaces { surface.stop() }
+    surfaces.removeAll()
     player?.pause()
     looper?.disableLooping()
     web?.stopLoading()

@@ -1,0 +1,112 @@
+import AppKit
+import Metal
+
+@MainActor
+func testEffects(_ assets: Assets) throws {
+  _ = try EffectGPU()
+  var pixels = Data()
+  for i in 0..<4096 {
+    pixels.append(UInt8(i % 64 * 4))
+    pixels.append(UInt8(i / 64 * 4))
+    pixels.append(UInt8(i % 2 * 255))
+    pixels.append(255)
+  }
+  let source = try Texture.image(pixels, format: 0, width: 64, height: 64)
+  func render(_ stack: EffectStack, _ t: Float, _ age: Float = 2) throws -> Data {
+    let desc = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: .bgra8Unorm,
+      width: 64, height: 64, mipmapped: false)
+    desc.storageMode = .shared
+    desc.usage = .shaderWrite
+    let target = stack.gpu.device.makeTexture(descriptor: desc)!
+    let command = stack.encode(to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0))!
+    command.commit()
+    command.waitUntilCompleted()
+    if let error = command.error { throw error }
+    var bytes = Data(count: 64 * 64 * 4)
+    bytes.withUnsafeMutableBytes {
+      target.getBytes(
+        $0.baseAddress!, bytesPerRow: 256, from: MTLRegionMake2D(0, 0, 64, 64), mipmapLevel: 0)
+    }
+    return bytes
+  }
+  for name in [
+    "waterripple", "waterwaves", "waterflow", "swing", "breathing", "fire",
+    "shake", "spin", "scroll", "transform", "distortion",
+  ] {
+    let effect: JSON = [
+      "file": "effects/\(name)/effect.json",
+      "passes": [
+        ["constantshadervalues": ["ui_editor_properties_animation_speed": ["value": 0.4]]]
+      ],
+    ]
+    let object: JSON = ["effects": [effect], "image": "models/test.json"]
+    let report = Compatibility.analyze(["objects": [object]], assets)
+    precondition(
+      report.status == .partial && report.supported.contains("Metal approximation: \(name)"))
+    let stack = EffectStack(object, image: source, assets: assets)!
+    let first = try render(stack, 0)
+    let second = try render(stack, 0.37)
+    precondition(first != second, name)
+    if stack.interactive {
+      let touched = try render(stack, 0.37, 0.35)
+      precondition(touched != second, name)
+    }
+  }
+  let mask = assets.root.appendingPathComponent("materials/masks/test.tex")
+  try FileManager.default.createDirectory(
+    at: mask.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let header = Data("TEXV0005\0TEXI0001\0".utf8) + words([9, 0, 2, 1, 2, 1, 0])
+  let body = Data("TEXB0001\0".utf8) + words([1, 1, 2, 1, 2]) + Data([0, 255])
+  try (header + body).write(to: mask)
+  let masked: JSON = [
+    "file": "effects/swing/effect.json", "passes": [["textures": ["masks/test"]]],
+  ]
+  let layer: JSON = ["image": "models/test.json", "effects": [masked, masked]]
+  let stack = EffectStack(layer, image: source, assets: assets)!
+  precondition(EffectStack(layer, image: source, assets: assets, budget: 32) == nil)
+  let parent = CALayer()
+  parent.frame = CGRect(x: 0, y: 0, width: 64, height: 64)
+  parent.contents = source
+  let surface = EffectSurface(stack, parent: parent, image: source)
+  surface.draw(mouse: nil, root: parent)
+  let deadline = Date().addingTimeInterval(3)
+  while parent.contents != nil && Date() < deadline {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+  }
+  precondition(parent.contents == nil)
+  surface.stop()
+  precondition(parent.contents != nil && parent.sublayers?.first == nil)
+  let first = try render(stack, 0)
+  let next = try render(stack, 0.6)
+  let row = 42 * 256
+  precondition(first[row..<row + 40] == next[row..<row + 40])
+  precondition(first[row + 200..<row + 240] != next[row + 200..<row + 240])
+  try FileManager.default.removeItem(at: mask)
+  precondition(EffectStack(layer, image: source, assets: assets) == nil)
+  precondition(
+    Compatibility.analyze(["objects": [layer]], assets).missing.contains("Missing mask: swing"))
+  precondition(
+    SceneEffect(["file": "effects/fire/effect.json", "visible": ["value": false]]) == nil)
+  precondition(SceneEffect(["file": "effects/workshop/123/fire/effect.json"]) == nil)
+  let rg = try Texture.image(Data([101, 210]), format: 8, width: 1, height: 1)
+  let data = rg.dataProvider!.data!
+  precondition(CFDataGetBytePtr(data)[1] == 210)
+  print("Metal animation and interactive ripple pixels passed")
+
+  // Optional read-only integration check for a local scene. No desktop or web content.
+  for path in CommandLine.arguments.dropFirst() {
+    let folder = URL(fileURLWithPath: path)
+    let local = try Assets(folder)
+    let scene = try Scene(json(local.read("scene.json")), local)
+    var animated = 0
+    let stacks = scene.items.compactMap(\.effects)
+    for stack in stacks {
+      if try render(stack, 0) != render(stack, 0.41) { animated += 1 }
+    }
+    print(
+      "\(folder.lastPathComponent): \(stacks.count) Metal layers, \(animated) changed between frames"
+    )
+    precondition(animated > 0)
+  }
+}

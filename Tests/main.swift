@@ -73,8 +73,10 @@ try MainActor.assumeIsolated {
   try fm.createDirectory(at: root, withIntermediateDirectories: true)
   defer { try? fm.removeItem(at: root) }
   try fixture(root)
+  _ = NSApplication.shared
   let project = try Project(root)
   let assets = try Assets(root)
+  try testEffects(assets)
   let packed = try json(assets.read("scene.json"))
   precondition(Compatibility.analyze(packed, assets).status == .compatible)
   let image: JSON = [
@@ -86,7 +88,8 @@ try MainActor.assumeIsolated {
     ["general": general, "objects": [image, ["particle": "test"]]], assets)
   precondition(partial.status == .partial && partial.supported.contains("Mouse parallax"))
   precondition(
-    partial.missing == ["Effect: effects/water/effect.json", "Particles", "SceneScript"])
+    partial.missing == ["Particles", "SceneScript"])
+  precondition(partial.supported.contains("Metal approximation: water"))
   try Data(#"{"material":"materials/test.json","puppet":"mesh.json"}"#.utf8)
     .write(to: root.appendingPathComponent("puppet.json"))
   let puppet = Compatibility.analyze(["objects": [["image": "puppet.json"]]], assets)
@@ -105,7 +108,6 @@ try MainActor.assumeIsolated {
   precondition((try? Project(root)) == nil)
   print("Package, LZ4, sprite, Metal BC1 and malformed input checks passed")
 
-  _ = NSApplication.shared
   guard let screen = NSScreen.main else { throw Failure("No display") }
   let desktop = Desktop(screen, project.content, show: false)
   precondition(

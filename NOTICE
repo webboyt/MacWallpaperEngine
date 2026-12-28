@@ -25,6 +25,8 @@ On 2026-12-28 the port added automatic wallpaper restart after system
 or display wake.
 On 2026-12-28 the port added library compatibility checks and filtering,
 display-aware parallax, optional web mouse input and an interactive Aurora demo.
+On 2026-12-28 the port added native Metal approximations for selected scene
+effects, interactive water ripples, mask decoding and offscreen rendering tests.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

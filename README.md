@@ -50,9 +50,11 @@ For a trusted web wallpaper, open the menu bar or library gear menu:
 | --- | --- |
 | Video | Muted looping with AVFoundation. H.264 MP4 is the safest choice. Formats requiring a separate codec may fail. |
 | Web | Local HTML, CSS and JavaScript in WebKit. Supplies default `applyUserProperties` values on load. Optional mouse movement and clicks. No audio spectrum or media integration. |
-| Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation and approximate mouse parallax. Supports raw RGBA, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
+| Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation, approximate mouse parallax and selected Metal effects. Supports raw RGBA, R8/RG88 masks, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
 
-Scenes can look static or incomplete. There is no Linux shader pipeline, SceneScript, particle simulation, puppet animation, 3D geometry, embedded video texture playback, text rendering, shared game asset library or effects stack. The menu shows the count of skipped objects; effects within drawn layers are omitted without incrementing that count. Projects with no drawable images return an error.
+**Animated scenes:** On static image layers, Metal approximates recognized water ripples, waves, flow, swing, breathing, flame flicker, shake, distortion, spin, scrolling and texture transforms. Move the pointer over water to create ripples. These effects run automatically and leave desktop clicks alone. They depend on the effect files declared in the scene; the app cannot infer which parts of an ordinary picture should move.
+
+The library marks approximations **Partial**. The renderer combines up to eight recognized effects per layer, uses one mask or flow map per effect, and skips effects with unreadable masks. It targets 30 frames per second and limits each output surface to 2,560 pixels on its longest side. Effects on animated sprites, custom shaders, SceneScript, particles, puppet animation, 3D geometry, embedded video textures, text and commercial shared assets remain unsupported. Scenes can still look static or incomplete. The menu counts skipped objects, not individual effects. Projects with no drawable images return an error.
 
 ## Build and test
 
@@ -75,7 +77,7 @@ open build/MacWallpaperEngine.app
 
 `scripts/release.sh` performs a clean build and creates `build/MacWallpaperEngine-arm64.zip` and `build/MacWallpaperEngine-source.tar.gz` alongside the app. For an incremental app-only build, run `./scripts/build.sh`. Both scripts initialize the upstream submodule if needed and check the bundled icon, architecture and signature. The icon is generated from `Artwork/Logo.svg`. Plain `make` still builds a development copy at the repository root.
 
-The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement, Spaces, or real Workshop content.
+The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, compares offscreen Metal frames and masks, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement or Spaces. To check a local scene that should animate, pass its folder to `.build/tests` after `make test`. This optional check expects a `scene.json` entry and at least one Metal layer that changes between two sampled frames.
 
 To launch with a path, or with an already installed Workshop ID in `~/Library/Application Support/Steam/steamapps/workshop/content/431960`, run one of these while the app is closed:
 

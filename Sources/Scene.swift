@@ -95,7 +95,21 @@ struct Texture {
       return image
     }
     var rgba = data
-    if format != 0 {
+    if format == 8 || format == 9 {
+      let channels = format == 8 ? 2 : 1
+      guard data.count == width * height * channels else { throw Failure("Invalid mask pixels.") }
+      rgba = Data(count: width * height * 4)
+      rgba.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+        data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+          for i in 0..<(width * height) {
+            dst[4 * i] = src[channels * i]
+            dst[4 * i + 1] = src[channels * i + channels - 1]
+            dst[4 * i + 2] = src[channels * i]
+            dst[4 * i + 3] = 255
+          }
+        }
+      }
+    } else if format != 0 {
       guard let decoder = BlockDecoder.shared else { throw Failure("BC textures require Metal.") }
       rgba = try decoder.decode(data, format, width, height)
     }
@@ -223,6 +237,7 @@ struct Scene {
   struct Item {
     let texture: Texture
     let object: JSON
+    let effects: EffectStack?
   }
   var items: [Item] = []
   let size: CGSize
@@ -234,6 +249,7 @@ struct Scene {
     let projection = general?["orthogonalprojection"] as? JSON
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
+    var effectBudget = 256 << 20
     for object in scene["objects"] as? [JSON] ?? [] {
       if value(object["visible"]) as? Bool == false { continue }
       guard let model = object["image"] as? String else {
@@ -245,7 +261,13 @@ struct Scene {
         if cache[name] == nil {
           cache[name] = try Texture(assets.read("materials/\(name).tex"))
         }
-        items.append(Item(texture: cache[name]!, object: object))
+        let texture = cache[name]!
+        let effects =
+          texture.duration == 0
+          ? EffectStack(object, image: texture.images[0], assets: assets, budget: effectBudget)
+          : nil
+        effectBudget -= effects?.bytes ?? 0
+        items.append(Item(texture: texture, object: object, effects: effects))
       } catch {
         skipped += 1
         reason = error.localizedDescription
@@ -259,7 +281,8 @@ struct Scene {
     size = CGSize(width: w > 0 ? w : base.width, height: h > 0 ? h : base.height)
   }
 
-  func render(in root: CALayer) -> [(CALayer, CGPoint, CGPoint)] {
+  @MainActor
+  func render(in root: CALayer, surfaces: inout [EffectSurface]) -> [(CALayer, CGPoint, CGPoint)] {
     let scale = max(root.bounds.width / size.width, root.bounds.height / size.height)
     var moving: [(CALayer, CGPoint, CGPoint)] = []
     for item in items {
@@ -291,6 +314,9 @@ struct Scene {
         layer.add(anim, forKey: "sprites")
       }
       root.addSublayer(layer)
+      if let effects = item.effects {
+        surfaces.append(EffectSurface(effects, parent: layer, image: image))
+      }
       let depth = Self.mouseDepth(obj, general: general)
       if depth != .zero {
         moving.append((layer, layer.position, depth))
