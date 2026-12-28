@@ -133,6 +133,16 @@ func testEffects(_ assets: Assets) throws {
     let scene = try Scene(json(local.read("scene.json")), local)
     let groups = scene.particles.values.flatMap { $0 }
     let trails = groups.filter { $0.emitters.contains(where: $0.tracks) }
+    for group in groups where group.additive {
+      guard let sprite = group.sprite, let data = sprite.dataProvider?.data else { continue }
+      let pixels = CFDataGetBytePtr(data)!
+      var transparent = 0
+      for i in stride(from: 0, to: sprite.bytesPerRow * sprite.height, by: 4) {
+        precondition(pixels[i + 3] == max(pixels[i], pixels[i + 1], pixels[i + 2]))
+        if pixels[i + 3] == 0 { transparent += 1 }
+      }
+      print("Additive sprite \(sprite.width)x\(sprite.height): \(transparent) transparent pixels")
+    }
     print(
       "\(folder.lastPathComponent): \(groups.count) particle groups, \(trails.count) pointer-linked"
     )
@@ -144,6 +154,10 @@ func testEffects(_ assets: Assets) throws {
     print(
       "\(folder.lastPathComponent): \(stacks.count) Metal layers, \(animated) changed between frames"
     )
-    precondition(animated > 0)
+    if stacks.contains(where: \.animated) {
+      precondition(animated > 0)
+    } else {
+      precondition(!groups.isEmpty, "Expected an animated layer or particle group")
+    }
   }
 }

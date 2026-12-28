@@ -22,6 +22,27 @@ struct ParticleGroup {
   let emitters: [JSON]
   let pointerIDs: Set<Int>
   let sprite: CGImage?
+  let additive: Bool
+
+  // Additive textures often store light intensity in RGB with an opaque black
+  // background. Keep premultiplied RGB intact while removing unused coverage.
+  private static func lightSprite(_ image: CGImage) -> CGImage? {
+    let stride = image.width * 4
+    guard
+      let context = CGContext(
+        data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+        bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
+          | CGImageAlphaInfo.premultipliedLast.rawValue
+      ), let data = context.data
+    else { return nil }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let pixels = data.assumingMemoryBound(to: UInt8.self)
+    for i in Swift.stride(from: 0, to: stride * image.height, by: 4) {
+      pixels[i + 3] = max(pixels[i], pixels[i + 1], pixels[i + 2])
+    }
+    return context.makeImage()
+  }
 
   init?(_ object: JSON, assets: Assets, preview: Bool = false) {
     guard let file = object["particle"] as? String,
@@ -40,14 +61,20 @@ struct ParticleGroup {
       })
     settings = data
     self.object = object
-    if !preview, let material = data["material"] as? String,
-      let passes = try? json(assets.read(material, limit: 1 << 20))["passes"] as? [JSON],
-      let texture = (passes.first?["textures"] as? [Any])?.first as? String,
+    let pass: JSON? =
+      preview
+      ? nil
+      : (data["material"] as? String).flatMap { material in
+        let definition = try? json(assets.read(material, limit: 1 << 20))
+        return (definition?["passes"] as? [JSON])?.first
+      }
+    additive = (pass?["blending"] as? String)?.lowercased() == "additive"
+    if let texture = (pass?["textures"] as? [Any])?.first as? String,
       let image = try? Texture(assets.read("materials/\(texture).tex", limit: 8 << 20)).images
         .first,
       image.width <= 1024, image.height <= 1024
     {
-      sprite = image
+      sprite = additive ? Self.lightSprite(image) : image
     } else {
       sprite = nil
     }
@@ -100,6 +127,10 @@ struct ParticleGroup {
       let linked = tracks(spec)
       let layer = CAEmitterLayer()
       layer.frame = root.bounds
+      if additive {
+        layer.renderMode = .additive
+        layer.compositingFilter = "screenBlendMode"
+      }
       let offset = vector(spec["origin"], [0, 0])
       let spread = vector(spec["directions"], [1, 1])
       let distance = number(spec["distancemax"], 0, 0...8192)
@@ -138,7 +169,8 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      cell.scale = width / CGFloat(image?.width ?? 32)
+      let longestEdge = max(image?.width ?? 32, image?.height ?? 32)
+      cell.scale = min(width / CGFloat(image?.width ?? 32), 512 / CGFloat(longestEdge))
       cell.scaleRange = cell.scale * 0.25
       layer.emitterCells = [cell]
       if linked {

@@ -31,6 +31,8 @@ On 2026-12-28 the port added approximate particles, pointer trails, lighting,
 bloom, optional system audio level response and single-mesh puppet animation.
 The MDL reader uses format information from the model documentation at
 https://github.com/deepratna-awale/open-wallpaper-engine-mac/blob/main/docs/models-plan.md
+On 2026-12-28 the port corrected additive particle compositing and bounded
+the size of elongated particle sprites.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

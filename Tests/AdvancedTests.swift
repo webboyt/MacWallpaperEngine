@@ -43,6 +43,7 @@ func puppetFixture() -> Data {
 
 @MainActor
 func testParticles(_ assets: Assets) throws {
+  try testParticleBlending(assets)
   let particle: JSON = [
     "emitter": [["name": "sphererandom", "rate": 30]],
     "controlpoint": [["id": 0, "flags": 1]], "maxcount": 12,
@@ -72,4 +73,35 @@ func testParticles(_ assets: Assets) throws {
   desktop.close()
   precondition(layer.superlayer == nil && desktop.timer?.isValid == false)
   print("Particles, mouse-linked emission, radial light and cleanup passed")
+}
+
+@MainActor
+private func testParticleBlending(_ assets: Assets) throws {
+  let folder = assets.root.appendingPathComponent("materials")
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  let header = Data("TEXV0005\0TEXI0001\0".utf8) + words([0, 0, 1, 2, 1, 2, 0])
+  let body =
+    Data("TEXB0001\0".utf8) + words([1, 1, 1, 2, 8]) + Data([0, 0, 0, 255, 255, 128, 0, 255])
+  try (header + body).write(to: folder.appendingPathComponent("ray.tex"))
+  let particle = #"{"material":"materials/ray.json","emitter":[{"name":"sphererandom"}]}"#
+  try Data(particle.utf8).write(to: assets.root.appendingPathComponent("ray.json"))
+  for blend in ["additive", "translucent"] {
+    let material = #"{"passes":[{"blending":"\#(blend)","textures":["ray"]}]}"#
+    try Data(material.utf8).write(to: folder.appendingPathComponent("ray.json"))
+    let group = ParticleGroup(["particle": "ray.json"], assets: assets)!
+    let bytes = group.sprite!.dataProvider!.data!
+    let rgba = CFDataGetBytePtr(bytes)!
+    precondition(rgba[3] == (blend == "additive" ? 0 : 255))
+    precondition(rgba[4] == 255 && rgba[7] == 255)
+    let root = CALayer()
+    var trails = [CAEmitterLayer]()
+    var remaining = 128
+    group.render(
+      in: root, size: CGSize(width: 100, height: 100), scale: 1, trails: &trails,
+      remaining: &remaining)
+    let emitter = root.sublayers!.first as! CAEmitterLayer
+    precondition((emitter.renderMode == .additive) == (blend == "additive"))
+    precondition((emitter.compositingFilter != nil) == (blend == "additive"))
+  }
+  print("Additive particle transparency and translucent sprite preservation passed")
 }
