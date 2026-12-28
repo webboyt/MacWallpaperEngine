@@ -80,6 +80,20 @@ final class ClockLayer {
     update(Date())
   }
 
+  // Reserve the full transformed box so wider digits never move the clock.
+  func keepVisible(in area: CGRect) {
+    guard !area.isEmpty, !layer.frame.isEmpty else { return }
+    let margin = min(16, area.width * 0.05, area.height * 0.05)
+    let safe = area.insetBy(dx: margin, dy: margin)
+    let factor = min(safe.width / layer.frame.width, safe.height / layer.frame.height)
+    if factor < 1 {
+      layer.setAffineTransform(layer.affineTransform().scaledBy(x: factor, y: factor))
+    }
+    let box = layer.frame
+    layer.position.x += max(safe.minX - box.minX, min(0, safe.maxX - box.maxX))
+    layer.position.y += max(safe.minY - box.minY, min(0, safe.maxY - box.maxY))
+  }
+
   func update(_ date: Date) {
     let string = clock.string(date)
     guard last != string else { return }

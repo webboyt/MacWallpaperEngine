@@ -52,6 +52,8 @@ It also added masked iris tracking and independent cursor ripple controls.
 Oversized scene inputs are scaled to retain interactions within Metal upload limits.
 On 2026-12-28 the port added continuous pointer ropes, limited clock layers,
 masked foliage sway, water normal maps, pointer wakes and optional scene fitting.
+On 2026-12-28 the port kept clock layers inside the visible scene and each
+display's usable desktop area in both fill and fit modes.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

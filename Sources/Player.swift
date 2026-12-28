@@ -91,6 +91,17 @@ final class Desktop {
       moving = scene.render(
         in: canvas, surfaces: &surfaces, trails: &trails, scripts: &scripts, overlays: overlays)
       if !overlays.clocks.isEmpty {
+        // NSScreen coordinates are global. The fitted canvas may also be
+        // offset from this display's origin by the letterbox bars.
+        let visible = screen.visibleFrame.offsetBy(dx: -rect.minX, dy: -rect.minY)
+        let insets = screen.safeAreaInsets
+        let safe = CGRect(
+          x: insets.left, y: insets.bottom,
+          width: rect.width - insets.left - insets.right,
+          height: rect.height - insets.top - insets.bottom
+        ).intersection(visible)
+        let area = canvas.bounds.intersection(canvas.convert(safe, from: root))
+        for clock in overlays.clocks { clock.keepVisible(in: area) }
         clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
           MainActor.assumeIsolated {
             CATransaction.begin()

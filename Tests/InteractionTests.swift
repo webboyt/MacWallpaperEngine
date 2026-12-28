@@ -161,6 +161,24 @@ private func testOverlays(_ assets: Assets) throws {
     "text": binding, "size": "280 64", "origin": "300 200 0", "font": "missing.ttf",
   ]
   let clock = SceneClock(object, assets: assets)!
+  let canvas = CALayer()
+  canvas.frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
+  let safe = CGRect(x: 60, y: 70, width: 1140, height: 700)
+  let overlay = ClockLayer(clock, in: canvas, size: canvas.bounds.size, scale: 1)
+  let original = overlay.layer.frame
+  overlay.keepVisible(in: safe)
+  precondition(overlay.layer.frame == original)
+  overlay.layer.position = CGPoint(x: 1240, y: 790)
+  overlay.keepVisible(in: safe)
+  precondition(safe.insetBy(dx: 16, dy: 16).contains(overlay.layer.frame))
+  precondition(overlay.layer.frame.size == original.size)
+  let adjusted = overlay.layer.position
+  overlay.update(Date(timeIntervalSince1970: 123))
+  precondition(overlay.layer.position == adjusted)
+  overlay.layer.position = .zero
+  overlay.layer.setAffineTransform(CGAffineTransform(rotationAngle: 0.25).scaledBy(x: 7, y: 7))
+  overlay.keepVisible(in: safe)
+  precondition(safe.contains(overlay.layer.frame))
   var calendar = Calendar(identifier: .gregorian)
   calendar.timeZone = TimeZone(secondsFromGMT: 0)!
   precondition(clock.string(Date(timeIntervalSince1970: 123), calendar: calendar) == "12-02-03")

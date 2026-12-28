@@ -187,6 +187,21 @@ func testEffects(_ assets: Assets) throws {
       "\(folder.lastPathComponent): \(settings.fields.count) controls, \(scene.items.reduce(0) { $0 + $1.scripts.count }) scripted properties"
     )
     let groups = scene.particles.values.flatMap { $0 }
+    if !scene.clocks.isEmpty {
+      let screen = NSScreen.main!
+      let visible = screen.visibleFrame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+      for fit in [false, true] {
+        let desktop = Desktop(screen, .scene(scene), show: false, fitScene: fit)
+        defer { desktop.close() }
+        let root = desktop.window.contentView!.layer!
+        for clock in desktop.overlays.clocks {
+          let box = clock.layer.convert(clock.layer.bounds, to: root)
+          precondition(
+            visible.contains(box) && clock.layer.superlayer!.bounds.contains(clock.layer.frame))
+          print("Clock fit=\(fit): \(box) inside \(visible)")
+        }
+      }
+    }
     if !scene.clocks.isEmpty || groups.contains(where: \.rope) {
       let desktop = Desktop(NSScreen.main!, .scene(scene), show: false, fitScene: true)
       defer { desktop.close() }
