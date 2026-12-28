@@ -146,6 +146,17 @@ func testEffects(_ assets: Assets) throws {
     let description = try json(local.read("scene.json"))
     let scene = try Scene(description, local)
     let groups = scene.particles.values.flatMap { $0 }
+    if folder.lastPathComponent == "2172298197" {
+      let rain = CALayer()
+      rain.frame = CGRect(origin: .zero, size: scene.size)
+      var trails = [CAEmitterLayer]()
+      var remaining = 2048
+      for group in groups {
+        group.render(in: rain, size: scene.size, scale: 1, trails: &trails, remaining: &remaining)
+      }
+      precondition(rain.sublayers?.count == 2)
+      checkDownpour(rain)
+    }
     let report = Compatibility.analyze(description, local)
     if report.missing.contains("Particle refraction (skipped)") {
       precondition(!groups.contains(where: \.requiresRefraction) && scene.skipped > 0)

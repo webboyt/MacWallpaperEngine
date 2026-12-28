@@ -123,25 +123,58 @@ struct ParticleGroup {
     return try? Texture.image(pixels, format: 0, width: width, height: height)
   }()
 
-  // The shared downpour sprite represents many drops per particle. Vary their
-  // spacing and length without multiplying the emitter's particle budget.
-  private static let shower: CGImage? = {
-    guard let streak,
+  // Scroll two copies of a seamless strip. The authored source can be far
+  // above the screen, so populate the entire fall path from the first frame.
+  @MainActor
+  private func rainStrip(in root: CALayer, source: CGPoint, width: CGFloat, cell: CAEmitterCell) {
+    let distance = min(16384, cell.velocity * CGFloat(cell.lifetime))
+    guard distance > 0, width > 0, cell.birthRate > 0, let streak = Self.streak,
       let ctx = CGContext(
-        data: nil, width: 320, height: 512, bitsPerComponent: 8, bytesPerRow: 0,
+        data: nil, width: 768, height: 1536, bitsPerComponent: 8, bytesPerRow: 0,
         space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-    else { return nil }
-    var rng = SystemRandomNumberGenerator()
-    for i in 0..<28 {
-      let height = CGFloat.random(in: 80...210, using: &rng)
-      let x = CGFloat(i * 11) + CGFloat.random(in: 2...10, using: &rng)
-      let y = CGFloat.random(in: 0...(512 - height), using: &rng)
-      ctx.setAlpha(CGFloat.random(in: 0.35...0.9, using: &rng))
-      ctx.draw(streak, in: CGRect(x: x, y: y, width: 2, height: height))
+    else { return }
+    let color = cell.color ?? CGColor(gray: 1, alpha: 1)
+    let count = min(1200, Int(cell.birthRate * cell.lifetime * 14))
+    for _ in 0..<count {
+      let rect = CGRect(
+        x: CGFloat.random(in: 0...766), y: CGFloat.random(in: 0..<1536),
+        width: CGFloat.random(in: 1.2...2.4), height: CGFloat.random(in: 48...140))
+      ctx.setAlpha(CGFloat.random(in: 0.4...1))
+      ctx.draw(streak, in: rect)
+      if rect.maxY > 1536 { ctx.draw(streak, in: rect.offsetBy(dx: 0, dy: -1536)) }
     }
-    return ctx.makeImage()
-  }()
+    ctx.setBlendMode(.sourceIn)
+    ctx.setAlpha(1)
+    ctx.setFillColor(color)
+    ctx.fill(CGRect(x: 0, y: 0, width: 768, height: 1536))
+    guard let tile = ctx.makeImage() else { return }
+    let field = CALayer()
+    field.frame = root.bounds
+    field.setAffineTransform(CGAffineTransform(rotationAngle: cell.emissionLongitude + .pi / 2))
+    let band = CALayer()
+    band.frame = CGRect(
+      x: source.x - width / 2, y: source.y - distance, width: width, height: distance)
+    band.masksToBounds = true
+    let strip = CALayer()
+    strip.frame = band.bounds
+    for i in 0...1 {
+      let copy = CALayer()
+      copy.frame = band.bounds.offsetBy(dx: 0, dy: CGFloat(i) * distance)
+      copy.contents = tile
+      strip.addSublayer(copy)
+    }
+    let fall = CABasicAnimation(keyPath: "position.y")
+    fall.fromValue = strip.position.y
+    fall.toValue = strip.position.y - distance
+    fall.duration = max(0.25, Double(cell.lifetime))
+    fall.timingFunction = CAMediaTimingFunction(name: .linear)
+    fall.repeatCount = .infinity
+    strip.add(fall, forKey: "downpour")
+    band.addSublayer(strip)
+    field.addSublayer(band)
+    root.addSublayer(field)
+  }
 
   @MainActor
   func render(
@@ -200,7 +233,8 @@ struct ParticleGroup {
         CGFloat(count) / lifetime,
         number(spec["rate"], 30, 0...512) * number(override["rate"], 1, 0...10))
       cell.birthRate = Float(rate)
-      remaining -= max(1, Int(ceil(rate * lifetime)))
+      let budget = max(1, Int(ceil(rate * lifetime)))
+      remaining -= budget
       let maximum = vector(setting("velocityrandom")["max"], [0, 0])
       let minimum = vector(setting("velocityrandom")["min"], maximum)
       let vx = (maximum[0] + minimum[0]) / 2
@@ -217,15 +251,12 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      if falling, downpour, !linked, let shower = Self.shower {
-        // Rotate the emission line and drops together so streaks follow their motion.
-        layer.setAffineTransform(CGAffineTransform(rotationAngle: cell.emissionLongitude + .pi / 2))
-        layer.emitterShape = .line
-        cell.emissionLongitude = -.pi / 2
-        cell.emissionRange = 0
-        cell.contents = shower
-        cell.scale = min(1.5, verticalScale * number(override["size"], 1, 0...10))
-        cell.alphaSpeed = 0
+      if falling, downpour, !linked, layer.emitterSize.width > 0 {
+        // Bound the number of strip textures even for low-rate emitters.
+        remaining = max(0, remaining - max(0, 64 - budget))
+        rainStrip(
+          in: root, source: layer.emitterPosition, width: layer.emitterSize.width, cell: cell)
+        continue
       } else if falling, let trail, let streak = Self.streak {
         // The authored exposure can be much shorter than a display frame.
         let exposure = number(trail["length"], 0.005, 1.0 / 55...1)

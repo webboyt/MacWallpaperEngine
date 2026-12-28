@@ -173,12 +173,40 @@ private func testRain(_ assets: Assets) throws {
   var trails = [CAEmitterLayer]()
   var remaining = 128
   group.render(in: root, size: root.bounds.size, scale: 1, trails: &trails, remaining: &remaining)
-  let layer = root.sublayers!.first as! CAEmitterLayer
-  let drops = layer.emitterCells![0]
-  let image = drops.contents as! CGImage
-  precondition(image.height > image.width && layer.emitterShape == .line)
-  precondition(layer.affineTransform().b < -0.15 && remaining == 78)
-  precondition(
-    drops.velocity * CGFloat(drops.lifetime) > layer.emitterPosition.y && drops.alphaSpeed == 0)
+  precondition(root.sublayers!.first!.affineTransform().b < -0.15 && remaining == 64)
+  checkDownpour(root)
   print("Refractive mask exclusion, rain streaks, tint and count passed")
+}
+
+@MainActor
+func checkDownpour(_ root: CALayer) {
+  let strips = root.sublayers!.map { $0.sublayers!.first!.sublayers!.first! }
+  func frame(_ seconds: Double) -> [UInt8] {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    for strip in strips {
+      let fall = strip.animation(forKey: "downpour") as! CABasicAnimation
+      precondition(fall.repeatCount.isInfinite && fall.duration > 0)
+      let from = fall.fromValue as! CGFloat
+      let to = fall.toValue as! CGFloat
+      precondition(from - to == strip.bounds.height)
+      strip.position.y = from + (to - from) * (seconds / fall.duration)
+    }
+    let ctx = CGContext(
+      data: nil, width: 960, height: 540, bitsPerComponent: 8, bytesPerRow: 960 * 4,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.scaleBy(x: 960 / root.bounds.width, y: 540 / root.bounds.height)
+    root.render(in: ctx)
+    let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
+    return (0..<(960 * 540)).map { pixels[$0 * 4 + 3] }
+  }
+  let first = frame(0)
+  let second = frame(1.0 / 30)
+  for row in 0..<3 {
+    let indices = (row * 180 * 960)..<((row + 1) * 180 * 960)
+    let changed = indices.filter { abs(Int(first[$0]) - Int(second[$0])) >= 6 }.count
+    precondition(changed > 500, "Rain is missing or stationary")
+    print("Downpour band \(row): \(changed) changed pixels")
+  }
 }
