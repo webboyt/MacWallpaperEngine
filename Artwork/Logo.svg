@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#20315c"/>
+      <stop offset=".6" stop-color="#101635"/>
+      <stop offset="1" stop-color="#090c26"/>
+    </linearGradient>
+    <linearGradient id="sun" x1=".25" y1="0" x2=".7" y2="1">
+      <stop stop-color="#fff4be"/>
+      <stop offset=".55" stop-color="#ffb68c"/>
+      <stop offset="1" stop-color="#ff766e"/>
+    </linearGradient>
+    <linearGradient id="ridge" x1=".1" y1="1" x2=".78" y2=".14">
+      <stop stop-color="#1688ff"/>
+      <stop offset=".53" stop-color="#16dfda"/>
+      <stop offset="1" stop-color="#a4ffec"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#4cffe4"/>
+      <stop offset=".52" stop-color="#1197df"/>
+      <stop offset="1" stop-color="#322489"/>
+    </linearGradient>
+    <linearGradient id="wave" x1=".04" y1=".8" x2="1" y2=".23">
+      <stop stop-color="#b06aff"/>
+      <stop offset=".47" stop-color="#6253ff"/>
+      <stop offset="1" stop-color="#59bdff"/>
+    </linearGradient>
+    <linearGradient id="curl" x1=".05" y1="1" x2=".95" y2="0">
+      <stop stop-color="#ec9aff"/>
+      <stop offset=".56" stop-color="#965bff"/>
+      <stop offset="1" stop-color="#413bc9"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#sky)"/>
+  <circle cx="678" cy="317" r="86" fill="url(#sun)"/>
+  <path fill="url(#fold)" d="M344 437 395 322Q441 238 493 324L612 519 533 613Z"/>
+  <path fill="url(#ridge)" d="M121 670 390 326C422 285 445 273 477 303 442 287 423 329 400 390L341 552C311 634 256 678 121 670Z"/>
+  <path fill="url(#curl)" d="M222 751C380 632 492 575 636 556 588 692 445 823 222 751Z"/>
+  <path fill="url(#wave)" d="M222 751C327 716 350 567 495 524 645 479 768 576 904 420 853 596 753 663 575 644 425 627 368 746 222 751Z"/>
+</svg>

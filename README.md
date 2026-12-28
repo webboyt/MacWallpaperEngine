@@ -1,0 +1,66 @@
+# Mac Wallpaper Engine
+
+A partial Apple Silicon port of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine). Runs local wallpapers in click-through windows behind desktop icons. The same project plays on every connected display, cropped to fill. Quitting reveals your usual macOS wallpaper.
+
+## Run
+
+Open **MacWallpaperEngine.app**. On first launch the wallpaper library appears. Reopen it from the mountain-and-wave icon in the menu bar → **Browse Wallpapers…**. Double-click a thumbnail to play it, or select one and click **Set Wallpaper**. Try **Aurora** for a built-in demo.
+
+The library scans Steam’s default `431960` folder. Use **Add Folder…** for another Workshop library, an individual project containing `project.json`, or a directory of MP4, MOV or M4V files. The scanner checks the selected directory and its immediate project subfolders. Click the refresh arrow after new downloads. **Folders → Remove from Library** forgets a manually added location without deleting files.
+
+Search by title, tag or folder ID, filter by wallpaper type, or click a heart to save a favorite. Thumbnails use project previews or a video frame when available. Browsing does not run web projects.
+
+Use **Open Wallpaper…** to switch, **Stop Wallpaper** to clear the selection, or **Quit** to exit and remember the selection for next launch. Keep the original files in place.
+
+Choose **Launch at Login** in the menu bar to start the app and restore your wallpaper when you sign in. Approve it in System Settings if prompted. A checkmark means it’s enabled. Choose it again to turn it off. With no wallpaper selected, the app starts quietly in the menu bar.
+
+## Download from Steam Workshop
+
+You need a Steam account that owns Wallpaper Engine. You can download individual items without CrossOver or a Windows Wallpaper Engine installation.
+
+1. In **Browse Wallpapers → Workshop…**, open the Workshop link and copy an individual wallpaper’s URL or numeric item ID. Paste it into the panel.
+2. Click **Download in Terminal**. If [SteamCMD](https://developer.valvesoftware.com/wiki/SteamCMD) is missing, the panel offers to install it with [Homebrew](https://brew.sh/) first. macOS may require Rosetta for the SteamCMD tool.
+3. In Terminal, type your Steam account name. Enter your password and approve Steam Guard only when prompted by SteamCMD. The player never reads your login details. SteamCMD may cache its own session.
+4. Wait for SteamCMD to report a successful download, then return to the library. It scans Steam’s default folder and `~/Library/Application Support/MacWallpaperEngine/SteamCMD/steamapps/workshop/content/431960`. If SteamCMD reports another location, use **Add Folder…** to select its `431960` directory.
+
+### Sync subscriptions
+
+Open **Workshop… → Sync Subscriptions… → Sync from Steam**. Sign in on Steam Community in the app. The player reads your Wallpaper Engine subscription pages and saves the latest list of titles and Workshop IDs locally. WebKit may remember your Steam sign-in. Web wallpapers use separate temporary browser storage.
+
+Review **In library** and **Missing**, then choose **Download Missing** to fetch absent items via SteamCMD. SteamCMD signs in separately in Terminal and runs up to 20 items per batch. The library’s **Subscribed** filter shows local matches. Repeat the sync after changing subscriptions or switching accounts. It runs on request, never changes Steam subscriptions, and keeps local files if you unsubscribe. It does not check for updates to existing downloads. This feature relies on Steam Community’s page layout.
+
+The downloader doesn’t expand collections or include the commercial shared assets needed by some scenes. Only play trusted projects: web wallpapers execute JavaScript, can access files in their project directory and may contact remote servers.
+
+## Compatibility
+
+| Type | Support |
+| --- | --- |
+| Video | Muted looping with AVFoundation. H.264 MP4 is the safest choice. Formats requiring a separate codec may fail. |
+| Web | Local HTML, CSS and JavaScript in WebKit. Supplies default `applyUserProperties` values on load. No audio spectrum, media integration or mouse clicks. |
+| Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation and approximate mouse parallax. Supports raw RGBA, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
+
+Scenes can look static or incomplete. There is no Linux shader pipeline, SceneScript, particle simulation, puppet animation, 3D geometry, embedded video texture playback, text rendering, shared game asset library or effects stack. The menu shows the count of skipped objects; effects within drawn layers are omitted without incrementing that count. Projects with no drawable images return an error.
+
+## Build and test
+
+Use an Apple Silicon Mac, macOS 13 or newer, and a current Xcode or Command Line Tools installation. From this repository:
+
+```sh
+./scripts/release.sh
+open build/MacWallpaperEngine.app
+```
+
+`scripts/release.sh` performs a clean build and creates `build/MacWallpaperEngine-arm64.zip` alongside the app. For an incremental app-only build, run `./scripts/build.sh`. Both scripts initialize the upstream submodule if needed and check the bundled icon, architecture and signature. The icon is generated from `Artwork/Logo.svg`. Plain `make` still builds a development copy at the repository root.
+
+The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement, Spaces, or real Workshop content.
+
+To launch with a path, or with an already installed Workshop ID in `~/Library/Application Support/Steam/steamapps/workshop/content/431960`, run one of these while the app is closed:
+
+```sh
+open build/MacWallpaperEngine.app --args "/absolute/path/to/wallpaper"
+open build/MacWallpaperEngine.app --args 1234567890
+```
+
+## Source and license
+
+GPLv3; see [LICENSE](LICENSE). The `upstream` submodule pins linux-wallpaperengine at `a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe`. The build links its C++ `PackageParser` and logger with a bounded binary reader in `Sources/Archive.cpp`. `Project.swift` and `Scene.swift` adapt the upstream project, scene, material and texture parsing logic. `Player.swift` replaces Linux desktop and playback services with AppKit, AVFoundation, WebKit and Core Animation. Metal decompresses BC textures on load.

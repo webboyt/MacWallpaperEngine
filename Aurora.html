@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Aurora</title>
+<style>
+body { margin:0; overflow:hidden; background:linear-gradient(#02071d,#14274c 68%,#3b4562); }
+canvas { display:block; width:100vw; height:100vh }
+body::before, body::after {
+  content:""; position:absolute; inset:-40%; mix-blend-mode:screen;
+  background:radial-gradient(ellipse 48% 31% at 50% 25%,transparent 60%,#2154b350 78%,#38ffcc96 90%,transparent 100%);
+  filter:blur(3vw); animation:drift 21s ease-in-out alternate infinite;
+}
+body::after { animation-duration:29s; animation-delay:-14s; transform-origin:70% 30%; filter:blur(4vw) hue-rotate(62deg); }
+@keyframes drift {
+  from { transform:translate(-18%,7%) rotate(22deg) scaleY(.86) }
+  to { transform:translate(15%,-8%) rotate(-25deg) scaleY(1.24) }
+}
+</style>
+<canvas></canvas>
+<script>
+const canvas=document.querySelector("canvas"), c=canvas.getContext("2d");
+function paint(){
+  const w=canvas.width=innerWidth*devicePixelRatio,h=canvas.height=innerHeight*devicePixelRatio;
+  c.fillStyle="white";
+  for(let i=0;i<w*h/5200;i++){
+    c.globalAlpha=Math.random()*.8;
+    c.beginPath(); c.arc(Math.random()*w,Math.random()*h,Math.random()*1.5,0,Math.PI*2); c.fill();
+  }
+}
+onresize=paint;paint();
+</script>

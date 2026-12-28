@@ -1,0 +1,278 @@
+import AVFoundation
+import AppKit
+import ServiceManagement
+import SwiftUI
+import WebKit
+
+@MainActor
+final class Desktop {
+  let window: NSWindow
+  var player: AVQueuePlayer?
+  var looper: AVPlayerLooper?
+  var timer: Timer?
+  var web: WKWebView?
+  var moving: [(CALayer, CGPoint, CGPoint)] = []
+
+  init(_ screen: NSScreen, _ content: Project.Content, show: Bool = true) {
+    let rect = screen.frame
+    window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+    window.setFrame(rect, display: false)
+    window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+    window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+    window.ignoresMouseEvents = true
+    window.hasShadow = false
+    window.backgroundColor = .black
+    window.isReleasedWhenClosed = false
+    let view = window.contentView!
+    view.wantsLayer = true
+    let root = view.layer!
+    switch content {
+    case .video(let file):
+      let queue = AVQueuePlayer()
+      queue.isMuted = true
+      player = queue
+      looper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: file))
+      let video = AVPlayerLayer(player: queue)
+      video.frame = root.bounds
+      video.videoGravity = .resizeAspectFill
+      root.addSublayer(video)
+      queue.play()
+    case .web(let file, let folder, let properties):
+      let config = WKWebViewConfiguration()
+      config.websiteDataStore = .nonPersistent()
+      config.mediaTypesRequiringUserActionForPlayback = .audio
+      if let data = try? JSONSerialization.data(withJSONObject: properties) {
+        let script = """
+          window.addEventListener('load', () => {
+              const props = JSON.parse(new TextDecoder().decode(
+                  Uint8Array.from(atob('\(data.base64EncodedString())'), c => c.charCodeAt(0))));
+              window.wallpaperPropertyListener?.applyUserProperties?.(props);
+          }, {once:true});
+          """
+        config.userContentController.addUserScript(
+          WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+      }
+      let browser = WKWebView(frame: view.bounds, configuration: config)
+      browser.autoresizingMask = [.width, .height]
+      view.addSubview(browser)
+      browser.loadFileURL(file, allowingReadAccessTo: folder)
+      web = browser
+    case .scene(let scene):
+      moving = scene.render(in: root)
+      if !moving.isEmpty {
+        timer = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
+          MainActor.assumeIsolated {
+            guard let self else { return }
+            let mouse = NSEvent.mouseLocation
+            let dx = min(1, max(-1, (mouse.x - rect.midX) * 2 / rect.width))
+            let dy = min(1, max(-1, (mouse.y - rect.midY) * 2 / rect.height))
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.1)
+            for (layer, center, depth) in self.moving {
+              layer.position = CGPoint(
+                x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
+            }
+            CATransaction.commit()
+          }
+        }
+      }
+    }
+    if show { window.orderFrontRegardless() }
+  }
+
+  func close() {
+    timer?.invalidate()
+    player?.pause()
+    looper?.disableLooping()
+    web?.stopLoading()
+    window.close()
+  }
+}
+
+@MainActor
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+  let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+  let label = NSMenuItem()
+  let library = Library()
+  private var libraryWindow: NSWindow?
+  private let loginItem = NSMenuItem(
+    title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+  var desktops: [Desktop] = []
+  var project: Project?
+  var loading: Task<Void, Never>?
+  private let loader = DispatchQueue(label: "local.macwallpaperengine.load", qos: .userInitiated)
+  let defaults = UserDefaults.standard
+  let demo = Bundle.main.url(forResource: "Aurora", withExtension: "html")
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+      let image = NSImage(contentsOf: icon)
+    {
+      NSApp.applicationIconImage = image
+      let menuIcon = image.copy() as! NSImage
+      menuIcon.size = NSSize(width: 22, height: 22)
+      status.button?.image = menuIcon
+    } else {
+      status.button?.image = NSImage(
+        systemSymbolName: "photo.on.rectangle", accessibilityDescription: nil)
+    }
+    status.button?.setAccessibilityLabel("Mac Wallpaper Engine")
+    let menu = NSMenu()
+    menu.delegate = self
+    status.menu = menu
+    label.title = "No wallpaper"
+    menu.addItem(label)
+    menu.addItem(.separator())
+    func action(_ title: String, _ selector: Selector, _ key: String = "") {
+      menu.addItem(withTitle: title, action: selector, keyEquivalent: key).target = self
+    }
+    action("Browse Wallpapers…", #selector(browse), "b")
+    action("Open Wallpaper…", #selector(choose), "o")
+    action("Play Aurora Demo", #selector(playDemo))
+    action("Stop Wallpaper", #selector(stop))
+    menu.addItem(.separator())
+    loginItem.target = self
+    menu.addItem(loginItem)
+    menu.addItem(.separator())
+    action("Quit Mac Wallpaper Engine", #selector(quit), "q")
+    if let arg = CommandLine.arguments.dropFirst().first, !arg.hasPrefix("-") {
+      if arg.allSatisfy(\.isNumber) {
+        let paths = Workshop.roots.map { $0.appendingPathComponent(arg) }
+        open(paths.first { FileManager.default.fileExists(atPath: $0.path) } ?? paths[0])
+      } else {
+        open(URL(fileURLWithPath: arg))
+      }
+    } else if let path = defaults.string(forKey: "lastWallpaper") {
+      open(URL(fileURLWithPath: path))
+    } else if SMAppService.mainApp.status != .enabled {
+      browse()
+    }
+  }
+
+  func applicationDidBecomeActive(_ notification: Notification) {
+    if libraryWindow?.isVisible == true && !library.loading { library.reload() }
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    browse()
+    return false
+  }
+
+  @objc func browse() {
+    if libraryWindow == nil {
+      let view = LibraryView(
+        library: library, apply: { [weak self] in self?.open($0) },
+        stop: { [weak self] in self?.stop() })
+      let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+      window.title = "Mac Wallpaper Engine"
+      window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+      window.isReleasedWhenClosed = false
+      window.setContentSize(NSSize(width: 960, height: 660))
+      window.center()
+      window.setFrameAutosaveName("WallpaperLibrary")
+      libraryWindow = window
+    }
+    library.reload()
+    NSApp.activate(ignoringOtherApps: true)
+    libraryWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    let state = SMAppService.mainApp.status
+    loginItem.state = state == .enabled ? .on : .off
+    loginItem.title =
+      state == .requiresApproval
+      ? "Launch at Login (Approval Required)…" : "Launch at Login"
+  }
+
+  @objc private func toggleLogin() {
+    let service = SMAppService.mainApp
+    do {
+      switch service.status {
+      case .enabled:
+        try service.unregister()
+      case .requiresApproval:
+        SMAppService.openSystemSettingsLoginItems()
+      default:
+        try service.register()
+        if service.status == .requiresApproval {
+          SMAppService.openSystemSettingsLoginItems()
+        }
+      }
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "Couldn’t change Launch at Login"
+      alert.informativeText = error.localizedDescription
+      alert.addButton(withTitle: "Open Login Items")
+      alert.addButton(withTitle: "Cancel")
+      NSApp.activate(ignoringOtherApps: true)
+      if alert.runModal() == .alertFirstButtonReturn {
+        SMAppService.openSystemSettingsLoginItems()
+      }
+    }
+  }
+
+  @objc func choose() {
+    let panel = NSOpenPanel()
+    panel.title = "Choose a Wallpaper Engine folder, project.json, movie or HTML file"
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = true
+    panel.prompt = "Play"
+    if FileManager.default.fileExists(atPath: Project.workshop.path) {
+      panel.directoryURL = Project.workshop
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    if panel.runModal() == .OK, let url = panel.url { open(url) }
+  }
+  @objc func playDemo() { if let demo { open(demo) } }
+  @objc func quit() { NSApp.terminate(nil) }
+  @objc func stop() {
+    loading?.cancel()
+    project = nil
+    library.active = nil
+    defaults.removeObject(forKey: "lastWallpaper")
+    label.title = "No wallpaper"
+    refresh()
+  }
+  func open(_ url: URL) {
+    loading?.cancel()
+    loading = Task {
+      do {
+        let next: Project = try await withCheckedThrowingContinuation { result in
+          loader.async {
+            result.resume(with: Result { try Project(url) })
+          }
+        }
+        try Task.checkCancellation()
+        if case .video(let file) = next.content {
+          let asset = AVURLAsset(url: file)
+          guard try await asset.load(.isPlayable),
+            try await !asset.loadTracks(withMediaType: .video).isEmpty
+          else { throw Failure("This movie format isn’t playable by AVFoundation. Try H.264 MP4.") }
+        }
+        guard !Task.isCancelled else { return }
+        project = next
+        library.active = Wallpaper.key(url)
+        label.title = next.title
+        if case .scene(let scene) = next.content {
+          label.title += " · Basic scene (\(scene.skipped) skipped)"
+        }
+        defaults.set(url.path, forKey: "lastWallpaper")
+        refresh()
+      } catch {
+        guard !Task.isCancelled else { return }
+        if project == nil { defaults.removeObject(forKey: "lastWallpaper") }
+        let alert = NSAlert(error: error)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+      }
+    }
+  }
+  func refresh() {
+    for desktop in desktops { desktop.close() }
+    desktops.removeAll()
+    if let project { desktops = NSScreen.screens.map { Desktop($0, project.content) } }
+  }
+  func applicationDidChangeScreenParameters(_ notification: Notification) { refresh() }
+}

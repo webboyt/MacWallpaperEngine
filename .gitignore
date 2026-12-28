@@ -1,0 +1,24 @@
+# Makefile intermediates, app bundles and packaged releases
+.build/
+/build/
+*.app/
+*.dSYM/
+*.o
+
+# macOS and Xcode local files
+.DS_Store
+._*
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+
+# Local SteamCMD installations and downloaded Workshop content
+/steamcmd/
+/steamapps/
+
+# Local settings, signing credentials and logs
+.env
+.env.local
+*.p12
+*.log
