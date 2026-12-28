@@ -47,6 +47,12 @@ Scenes can look static or incomplete. There is no Linux shader pipeline, SceneSc
 
 ## Build and test
 
+### Automatic releases
+
+[GitHub Actions](https://github.com/webboyt/MacWallpaperEngine/actions/workflows/release.yml) builds each new first-parent commit pushed to `main` on an Apple Silicon runner. A merge commit represents the merged branch. Each successful build gets a [GitHub Release](https://github.com/webboyt/MacWallpaperEngine/releases) tagged `main-<12-character commit ID>` with the ARM64 ZIP, matching GPL source archive and `SHA256SUMS`. Only the current `main` tip is marked latest. To retry the current tip, choose **Run workflow** on `main`. Existing releases are left unchanged.
+
+### Local builds
+
 Use an Apple Silicon Mac, macOS 13 or newer, and a current Xcode or Command Line Tools installation. From this repository:
 
 ```sh
