@@ -30,6 +30,7 @@ These instructions apply throughout this repository. Read them before making cha
 | `Sources/Scene.swift` | Resolve scene → model → material → base texture. Read TEX containers, raw LZ4, ImageIO/RGBA and Metal BC1/2/3/7. Core Animation draws transformed image layers, sprites and approximate mouse parallax. |
 | `Sources/Effects.swift` | Translate known scene effects into native Metal texture warps. Share detection with compatibility checks. Keep project shader code out of the Metal compiler. |
 | `Sources/Particles.swift` | Bounded Core Animation emitters, per-display cursor trails and radial lights. |
+| `Sources/Overlays.swift` | Per-display pointer ropes and limited local clocks. Use project fonts without installing them. Clear overlay state and stop clock timers on teardown. |
 | `Sources/Puppet.swift` | Bounded MDLV/MDLS/MDLA reader, bone transforms and Metal skinning for a single 2D mesh and clip. |
 | `Sources/Audio.swift` | Optional ScreenCaptureKit audio level for native scene effects. Never register video output, save audio or pass samples to web content. |
 | `Sources/SceneScript.swift` | Bounded native expression parser and per-display image-layer handlers. Never execute arbitrary project code or run handlers during library inspection. |
@@ -49,7 +50,7 @@ Keep UI and window lifecycle on the main actor. Do expensive loading, indexing a
 - Web pointer sharing is opt-in per playback. Native web clicks temporarily raise the wallpaper above desktop icons for 30 seconds. Restore click-through on timeout, refresh and project changes.
 - Scene support is experimental. Only the base texture of the first material pass is drawn. Static image layers can apply up to eight approximate Metal effects with masks and pointer ripples. Particles, lighting, bloom, SceneScript and puppet animation are limited approximations. Preserve the static fallback, off-main drawable acquisition and surface cleanup. Missing features include the full upstream shader pipeline, text, 3D, embedded video textures and commercial shared assets. A skipped-object count does not capture every omitted effect. Preserve useful errors for scenes with no drawable layers.
 - System audio capture requires per-playback opt-in and stops on project switch, Stop or quit. Test with synthetic levels; do not trigger macOS recording permissions during automated tests.
-- `UserDefaults` keys: `lastWallpaper`, `favorites`, `libraryFolders`, `subscriptions`, `subscriptionSync`, `hideMenuBarIcon`. Quit preserves the last selection; Stop clears it. Keep the library gear menu and Finder reopen handler available so users can restore a hidden menu bar icon. `SMAppService.mainApp` controls opt-in Launch at Login. Do not change the user's login settings during tests.
+- `UserDefaults` keys: `lastWallpaper`, `favorites`, `libraryFolders`, `subscriptions`, `subscriptionSync`, `hideMenuBarIcon`, `fitEntireScene`. Scenes default to aspect fill. Keep pointer input relative to the fitted canvas when fitting is enabled. Quit preserves the last selection; Stop clears it. Keep the library gear menu and Finder reopen handler available so users can restore a hidden menu bar icon. `SMAppService.mainApp` controls opt-in Launch at Login. Do not change the user's login settings during tests.
 
 ## Steam integration
 

@@ -19,6 +19,9 @@ final class Desktop {
   private var surfaces = [EffectSurface]()
   var trails = [CAEmitterLayer]()
   private var scripts = [ScriptLayer]()
+  let overlays = SceneOverlays()
+  private var sceneRoot: CALayer?
+  private var clockTimer: Timer?
   private let startTime = CACurrentMediaTime()
   weak var audio: SceneAudio?
   private var lastPointer: CGPoint?
@@ -26,7 +29,7 @@ final class Desktop {
   private let frame: CGRect
   private let normalLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
 
-  init(_ screen: NSScreen, _ content: Project.Content, show: Bool = true) {
+  init(_ screen: NSScreen, _ content: Project.Content, show: Bool = true, fitScene: Bool = false) {
     let rect = screen.frame
     frame = rect
     window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -72,9 +75,35 @@ final class Desktop {
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
-      moving = scene.render(in: root, surfaces: &surfaces, trails: &trails, scripts: &scripts)
+      let canvas: CALayer
+      if fitScene {
+        let factor = min(rect.width / scene.size.width, rect.height / scene.size.height)
+        canvas = CALayer()
+        canvas.bounds.size = CGSize(
+          width: scene.size.width * factor, height: scene.size.height * factor)
+        canvas.position = CGPoint(x: root.bounds.midX, y: root.bounds.midY)
+        canvas.masksToBounds = true
+        root.addSublayer(canvas)
+      } else {
+        canvas = root
+      }
+      sceneRoot = canvas
+      moving = scene.render(
+        in: canvas, surfaces: &surfaces, trails: &trails, scripts: &scripts, overlays: overlays)
+      if !overlays.clocks.isEmpty {
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+          MainActor.assumeIsolated {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for clock in self?.overlays.clocks ?? [] { clock.update(Date()) }
+            CATransaction.commit()
+          }
+        }
+      }
       if !scripts.isEmpty { updatePointer(NSEvent.mouseLocation) }
-      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty || !scripts.isEmpty {
+      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty || !scripts.isEmpty
+        || !overlays.ropes.isEmpty
+      {
         trackPointer()
       }
     }
@@ -93,14 +122,16 @@ final class Desktop {
   }
 
   func updatePointer(_ mouse: CGPoint) {
-    let point = Self.normalized(mouse, in: frame)
-    if !surfaces.isEmpty || !scripts.isEmpty, let root = window.contentView?.layer {
-      let local = point.map { CGPoint(x: $0.x * frame.width, y: $0.y * frame.height) }
-      if !scripts.isEmpty {
+    let area = sceneRoot?.frame.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame
+    let point = Self.normalized(mouse, in: area)
+    if let root = sceneRoot {
+      let local = point.map { CGPoint(x: $0.x * area.width, y: $0.y * area.height) }
+      if !scripts.isEmpty || !overlays.ropes.isEmpty {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let time = CACurrentMediaTime() - startTime
         for script in scripts { script.update(local, root: root, time: time) }
+        for rope in overlays.ropes { rope.update(local, time: time) }
         CATransaction.commit()
       }
       let level = audio?.level ?? 0
@@ -138,7 +169,7 @@ final class Desktop {
       CATransaction.setDisableActions(true)
       for trail in trails {
         if let point {
-          trail.emitterPosition = CGPoint(x: point.x * frame.width, y: point.y * frame.height)
+          trail.emitterPosition = CGPoint(x: point.x * area.width, y: point.y * area.height)
         }
         trail.birthRate = point == nil ? 0 : 1
       }
@@ -162,6 +193,10 @@ final class Desktop {
 
   func close() {
     timer?.invalidate()
+    clockTimer?.invalidate()
+    overlays.clocks.removeAll()
+    overlays.ropes.removeAll()
+    sceneRoot = nil
     for surface in surfaces { surface.stop() }
     surfaces.removeAll()
     scripts.removeAll()
@@ -178,6 +213,8 @@ final class Desktop {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   let settingsMenu = NSMenu()
+  private let fitItem = NSMenuItem(
+    title: "Fit Entire Scene", action: #selector(toggleSceneFit), keyEquivalent: "")
   private let propertiesItem = NSMenuItem(
     title: "Wallpaper Settings…", action: #selector(editProperties), keyEquivalent: "")
   private let motionItem = NSMenuItem(
@@ -238,7 +275,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
-    for item in [propertiesItem, motionItem, clickItem, audioItem] {
+    for item in [propertiesItem, fitItem, motionItem, clickItem, audioItem] {
       item.target = self
       item.isHidden = true
       menu.addItem(item)
@@ -484,6 +521,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func open(_ url: URL) { open(url, edits: nil) }
 
+  @objc private func toggleSceneFit() {
+    guard case .scene = project?.content else { return }
+    defaults.set(!defaults.bool(forKey: "fitEntireScene"), forKey: "fitEntireScene")
+    refresh()
+  }
+
   func open(_ url: URL, edits: JSON?) {
     loading?.cancel()
     let key = Project.settingsKey(url)
@@ -550,13 +593,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       withTarget: self, selector: #selector(refresh), object: nil)
     for desktop in desktops { desktop.close() }
     desktops.removeAll()
+    let fit = defaults.bool(forKey: "fitEntireScene")
+    fitItem.state = fit ? .on : .off
+    fitItem.isHidden = true
     if let project {
-      desktops = NSScreen.screens.map { Desktop($0, project.content, show: showDesktops) }
+      desktops = NSScreen.screens.map {
+        Desktop($0, project.content, show: showDesktops, fitScene: fit)
+      }
     }
     for desktop in desktops { desktop.audio = audio }
     propertiesItem.isHidden = project?.settings.fields.isEmpty ?? true
     audioItem.isHidden = true
     if case .scene(let scene) = project?.content {
+      fitItem.isHidden = false
       audioItem.isHidden = !scene.items.contains { $0.effects?.reactive == true }
     }
     updateWebInput()

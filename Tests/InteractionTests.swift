@@ -3,6 +3,7 @@ import WebKit
 
 @MainActor
 func testInteraction(_ assets: Assets) throws {
+  try testOverlays(assets)
   let properties: JSON = [
     "enabled": ["type": "bool", "value": true],
     "mode": ["type": "combo", "value": "1", "options": [["value": "1"], ["value": "2"]]],
@@ -65,7 +66,8 @@ func testInteraction(_ assets: Assets) throws {
   var scripts = [ScriptLayer]()
   var surfaces = [EffectSurface]()
   var trails = [CAEmitterLayer]()
-  _ = scene.render(in: root, surfaces: &surfaces, trails: &trails, scripts: &scripts)
+  _ = scene.render(
+    in: root, surfaces: &surfaces, trails: &trails, scripts: &scripts, overlays: SceneOverlays())
   let layer = root.sublayers![0]
   scripts[0].update(nil, root: root, time: 0)
   precondition(!layer.isHidden && layer.opacity == 1)
@@ -113,6 +115,12 @@ func testInteraction(_ assets: Assets) throws {
   app.open(rootURL, edits: ["mode": "2", "brightness": 0.8])
   waitForLoad()
   precondition(app.project?.settings.fields.count == 3)
+  let fit = app.settingsMenu.indexOfItem(withTitle: "Fit Entire Scene")
+  precondition(fit >= 0 && app.settingsMenu.item(at: fit)?.isHidden == false)
+  app.settingsMenu.performActionForItem(at: fit)
+  let fitted = app.desktops[0].window.contentView!.layer!.sublayers![0]
+  precondition(abs(fitted.bounds.width / fitted.bounds.height - 800.0 / 600.0) < 0.001)
+  precondition(fitted.masksToBounds && defaults.bool(forKey: "fitEntireScene"))
   precondition(app.settingsMenu.item(withTitle: "Wallpaper Settings…")?.isHidden == false)
   precondition(app.desktops.first?.timer?.isValid == true)
   app.stop()
@@ -141,4 +149,53 @@ func testInteraction(_ assets: Assets) throws {
   }
   precondition(app.desktops.first?.web?.title == "Updated")
   print("SceneScript bounds, hover, time, settings persistence, reset and web properties passed")
+}
+
+@MainActor
+private func testOverlays(_ assets: Assets) throws {
+  let binding: JSON = [
+    "script": "let t = new Date(); t.getHours(); t.getMinutes();",
+    "scriptproperties": ["showSeconds": true, "use24hFormat": false, "delimiter": "-"],
+  ]
+  let object: JSON = [
+    "text": binding, "size": "280 64", "origin": "300 200 0", "font": "missing.ttf",
+  ]
+  let clock = SceneClock(object, assets: assets)!
+  var calendar = Calendar(identifier: .gregorian)
+  calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+  precondition(clock.string(Date(timeIntervalSince1970: 123), calendar: calendar) == "12-02-03")
+  precondition(clock.string(Date(timeIntervalSince1970: 46800), calendar: calendar) == "01-00-00")
+  let rope: JSON = [
+    "renderer": [["name": "rope"]], "controlpoint": [["id": 0, "flags": 1]],
+    "emitter": [["name": "sphererandom", "rate": 30]],
+    "initializer": [["name": "lifetimerandom", "max": 1]],
+  ]
+  try JSONSerialization.data(withJSONObject: rope).write(
+    to: assets.root.appendingPathComponent("line.json"))
+  let description: JSON = ["objects": [object, ["particle": "line.json"]]]
+  let scene = try Scene(description, assets)
+  let report = Compatibility.analyze(description, assets)
+  precondition(report.status == .partial && report.missing.isEmpty && scene.skipped == 0)
+  let desktop = Desktop(NSScreen.main!, .scene(scene), show: false)
+  defer { desktop.close() }
+  precondition(
+    desktop.overlays.clocks.count == 1 && desktop.overlays.ropes.count == 1
+      && desktop.trails.isEmpty)
+  let line = desktop.overlays.ropes[0]
+  let clockLayer = desktop.overlays.clocks[0].layer
+  let bounds = clockLayer.path!.boundingBoxOfPath
+  precondition(
+    abs(bounds.midX - clockLayer.bounds.midX) < 0.1
+      && abs(bounds.midY - clockLayer.bounds.midY) < 0.1)
+  let strokes = desktop.window.contentView!.layer!.sublayers!.flatMap { $0.sublayers ?? [] }
+    .compactMap { $0 as? CAShapeLayer }
+  line.update(CGPoint(x: 10, y: 10), time: 0)
+  line.update(CGPoint(x: 210, y: 90), time: 0.1)
+  precondition(strokes.contains { $0.path?.boundingBox.width == 200 })
+  line.update(CGPoint(x: 210, y: 90), time: 1.5)
+  precondition(strokes.allSatisfy { $0.path == nil })
+  line.update(nil, time: 1.6)
+  line.update(CGPoint(x: 400, y: 90), time: 1.7)
+  precondition(strokes.allSatisfy { $0.path == nil })
+  print("Clock formatting, connected pointer trail, fade and display exit passed")
 }

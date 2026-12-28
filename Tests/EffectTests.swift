@@ -14,7 +14,7 @@ func testEffects(_ assets: Assets) throws {
   let source = try Texture.image(pixels, format: 0, width: 64, height: 64)
   func render(
     _ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0,
-    cursor: SIMD2<Float> = SIMD2(repeating: 0.5)
+    cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = []
   ) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
@@ -23,7 +23,8 @@ func testEffects(_ assets: Assets) throws {
     desc.usage = [.shaderWrite, .renderTarget]
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
     let command = stack.encode(
-      to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level, cursor: cursor)!
+      to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level, cursor: cursor,
+      history: history)!
     command.commit()
     command.waitUntilCompleted()
     if let error = command.error { throw error }
@@ -68,7 +69,7 @@ func testEffects(_ assets: Assets) throws {
     "Skeletal skinning, malformed models, synthetic audio pulses, bloom and light shafts passed")
   for name in [
     "waterripple", "waterwaves", "waterflow", "swing", "breathing", "fire",
-    "shake", "spin", "scroll", "transform", "distortion",
+    "shake", "spin", "scroll", "transform", "distortion", "foliagesway",
   ] {
     let effect: JSON = [
       "file": "effects/\(name)/effect.json",
@@ -99,6 +100,14 @@ func testEffects(_ assets: Assets) throws {
   let header = Data("TEXV0005\0TEXI0001\0".utf8) + words([9, 0, 2, 1, 2, 1, 0])
   let body = Data("TEXB0001\0".utf8) + words([1, 1, 2, 1, 2]) + Data([0, 255])
   try (header + body).write(to: mask)
+  let mapped: JSON = [
+    "file": "effects/waterripple/effect.json",
+    "passes": [["textures": [NSNull(), "masks/test", "masks/test"]]],
+  ]
+  let mappedStack = EffectStack(["effects": [mapped]], image: source, assets: assets)!
+  let normalA = try render(mappedStack, 0)
+  let normalB = try render(mappedStack, 0.38)
+  precondition(normalA != normalB && normalA.prefix(32) == normalB.prefix(32))
   let water: JSON = [
     "file": "effects/waterripple/effect.json",
     "passes": [["textures": ["masks/test"], "constantshadervalues": ["strength": 0]]],
@@ -115,6 +124,8 @@ func testEffects(_ assets: Assets) throws {
   pointer["visible"] = false
   let disabled = EffectStack(["effects": [water, pointer]], image: source, assets: assets)!
   let on = try render(enabled, 0, 0.1)
+  let wake = try render(enabled, 0, 0.1, history: [SIMD4(0.8, 0.5, 0.25, 0)])
+  precondition(wake != on)
   let off = try render(disabled, 0, 0.1)
   precondition(on != off && enabled.interactive && !disabled.interactive)
   let iris: JSON = [
@@ -176,6 +187,19 @@ func testEffects(_ assets: Assets) throws {
       "\(folder.lastPathComponent): \(settings.fields.count) controls, \(scene.items.reduce(0) { $0 + $1.scripts.count }) scripted properties"
     )
     let groups = scene.particles.values.flatMap { $0 }
+    if !scene.clocks.isEmpty || groups.contains(where: \.rope) {
+      let desktop = Desktop(NSScreen.main!, .scene(scene), show: false, fitScene: true)
+      defer { desktop.close() }
+      let overlays = desktop.overlays
+      precondition(overlays.clocks.count == scene.clocks.values.flatMap { $0 }.count)
+      print(
+        "\(folder.lastPathComponent): \(overlays.clocks.count) clocks, \(overlays.ropes.count) continuous trails"
+      )
+      for rope in overlays.ropes {
+        rope.update(CGPoint(x: 50, y: 50), time: 0)
+        rope.update(CGPoint(x: 300, y: 100), time: 0.1)
+      }
+    }
     let showers = groups.filter(\.downpour)
     if !showers.isEmpty {
       let rain = CALayer()
@@ -218,7 +242,9 @@ func testEffects(_ assets: Assets) throws {
     if stacks.contains(where: \.animated) {
       precondition(animated > 0)
     } else {
-      precondition(!groups.isEmpty, "Expected an animated layer or particle group")
+      precondition(
+        !groups.isEmpty || !scene.clocks.isEmpty,
+        "Expected an animated layer, clock or particle group")
     }
   }
 }

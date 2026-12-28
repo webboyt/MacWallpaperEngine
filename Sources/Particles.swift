@@ -23,6 +23,8 @@ struct ParticleGroup {
   let pointerIDs: Set<Int>
   let sprite: CGImage?
   let additive: Bool
+  let rope: Bool
+  let overbright: CGFloat
   let requiresRefraction: Bool
   let downpour: Bool
   let missingLargeSprite: Bool
@@ -69,6 +71,9 @@ struct ParticleGroup {
       return (definition?["passes"] as? [JSON])?.first
     }
     additive = (pass?["blending"] as? String)?.lowercased() == "additive"
+    let constants = pass?["constantshadervalues"] as? JSON
+    overbright = number(
+      constants?["ui_editor_properties_overbright"] ?? constants?["overbright"], 1, 0...8)
     // The first texture of a refractive pass is a coverage mask, never a color sprite.
     requiresRefraction = number((pass?["combos"] as? JSON)?["REFRACT"], 0) != 0
     let texture = (pass?["textures"] as? [Any])?.first as? String
@@ -87,6 +92,7 @@ struct ParticleGroup {
       : sprite == nil
     let initial = data["initializer"] as? [JSON] ?? []
     let renderers = data["renderer"] as? [JSON] ?? []
+    rope = renderers.contains { $0["name"] as? String == "rope" }
     // Approximate only dense, broad sheets of fast falling sprites. Point
     // splashes, cursor effects and slow drifting particles retain their own paths.
     let velocity = initial.first { $0["name"] as? String == "velocityrandom" }
@@ -217,7 +223,7 @@ struct ParticleGroup {
   @MainActor
   func render(
     in root: CALayer, size: CGSize, scale: CGFloat, trails: inout [CAEmitterLayer],
-    remaining: inout Int
+    remaining: inout Int, overlays: SceneOverlays? = nil
   ) {
     let override = object["instanceoverride"] as? JSON ?? [:]
     let initial = settings["initializer"] as? [JSON] ?? []
@@ -286,6 +292,15 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
+      if linked, rope, let overlays {
+        guard rate > 0, width > 0, overlays.ropes.count < 8 else { continue }
+        overlays.ropes.append(
+          PointerRope(
+            in: root, width: width * 0.28,
+            lifetime: lifetime * number(override["lifetime"], 1, 0...10),
+            color: color, gain: overbright, additive: additive))
+        continue
+      }
       if downpour && (!falling || cell.velocity == 0 || layer.emitterSize.width == 0) {
         continue
       }

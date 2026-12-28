@@ -242,6 +242,7 @@ struct Scene {
   }
   var items: [Item] = []
   var particles: [Int: [ParticleGroup]] = [:]
+  var clocks: [Int: [SceneClock]] = [:]
   var lights: [JSON] = []
   let size: CGSize
   let general: JSON?
@@ -256,6 +257,7 @@ struct Scene {
     var cache: [String: Texture] = [:]
     var effectBudget = 256 << 20
     var groupCount = 0
+    var clockCount = 0
     var scriptBudget = 128
     for object in scene["objects"] as? [JSON] ?? [] {
       var scripts = [String: SceneScript]()
@@ -269,6 +271,11 @@ struct Scene {
       }
       if value(object["visible"]) as? Bool == false && scripts["visible"] == nil { continue }
       guard let model = object["image"] as? String else {
+        if clockCount < 8, let clock = SceneClock(object, assets: assets) {
+          clocks[items.count, default: []].append(clock)
+          clockCount += 1
+          continue
+        }
         if object["particle"] is String, groupCount < 64,
           let group = ParticleGroup(object, assets: assets)
         {
@@ -304,7 +311,7 @@ struct Scene {
       }
     }
     let base = items.first?.texture.images.first
-    guard base != nil || !particles.isEmpty || !lights.isEmpty else {
+    guard base != nil || !particles.isEmpty || !lights.isEmpty || !clocks.isEmpty else {
       throw Failure("Cannot render scene. \(reason)")
     }
     let w = projection?["width"] as? Int ?? 0
@@ -315,7 +322,7 @@ struct Scene {
   @MainActor
   func render(
     in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer],
-    scripts: inout [ScriptLayer]
+    scripts: inout [ScriptLayer], overlays: SceneOverlays
   )
     -> [(CALayer, CGPoint, CGPoint)]
   {
@@ -324,7 +331,12 @@ struct Scene {
     var remaining = 2048
     for index in 0...items.count {
       for particle in particles[index] ?? [] {
-        particle.render(in: root, size: size, scale: scale, trails: &trails, remaining: &remaining)
+        particle.render(
+          in: root, size: size, scale: scale, trails: &trails, remaining: &remaining,
+          overlays: overlays)
+      }
+      for clock in clocks[index] ?? [] {
+        overlays.clocks.append(ClockLayer(clock, in: root, size: size, scale: scale))
       }
       guard index < items.count else { break }
       let item = items[index]

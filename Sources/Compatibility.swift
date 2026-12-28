@@ -89,14 +89,15 @@ struct Compatibility {
         }
         for (key, child) in dict {
           let parsed =
-            depth == 2 && dict["image"] is String && scriptBudget > 0
-            && SceneScript.keys.contains(key) && SceneScript(child, key: key) != nil
+            (depth == 2 && dict["image"] is String && scriptBudget > 0
+              && SceneScript.keys.contains(key) && SceneScript(child, key: key) != nil)
+          let clock = depth == 2 && key == "text" && SceneClock.recognizes(dict)
           if parsed {
             scriptBudget -= 1
             supported.insert("SceneScript (limited)")
             approximate = true
           }
-          inspectScripts(child, depth: depth + 1, recognized: parsed)
+          inspectScripts(child, depth: depth + 1, recognized: parsed || clock)
         }
       } else if let array = node as? [Any] {
         for child in array { inspectScripts(child, depth: depth + 1) }
@@ -108,6 +109,12 @@ struct Compatibility {
       if value(object["visible"]) as? Bool == false
         && SceneScript(object["visible"], key: "visible") == nil
       {
+        continue
+      }
+      if !(object["image"] is String), SceneClock.recognizes(object) {
+        hasOverlay = true
+        supported.insert("Local clock (approximate)")
+        approximate = true
         continue
       }
       if !(object["image"] is String),
@@ -126,6 +133,9 @@ struct Compatibility {
           continue
         }
         hasOverlay = true
+        if group.rope && group.emitters.contains(where: group.tracks) {
+          supported.insert("Continuous pointer trail")
+        }
         supported.insert(
           group.emitters.contains(where: group.tracks)
             ? "Cursor trail (approximate)" : "Particles (approximate)")
