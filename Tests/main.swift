@@ -74,6 +74,29 @@ try MainActor.assumeIsolated {
   defer { try? fm.removeItem(at: root) }
   try fixture(root)
   let project = try Project(root)
+  let assets = try Assets(root)
+  let packed = try json(assets.read("scene.json"))
+  precondition(Compatibility.analyze(packed, assets).status == .compatible)
+  let image: JSON = [
+    "image": "models/test.json", "parallaxDepth": "2 1",
+    "effects": [["file": "effects/water/effect.json"]], "origin": ["script": "unused"],
+  ]
+  let general: JSON = ["cameraparallax": true, "cameraparallaxmouseinfluence": 0.5]
+  let partial = Compatibility.analyze(
+    ["general": general, "objects": [image, ["particle": "test"]]], assets)
+  precondition(partial.status == .partial && partial.supported.contains("Mouse parallax"))
+  precondition(
+    partial.missing == ["Effect: effects/water/effect.json", "Particles", "SceneScript"])
+  try Data(#"{"material":"materials/test.json","puppet":"mesh.json"}"#.utf8)
+    .write(to: root.appendingPathComponent("puppet.json"))
+  let puppet = Compatibility.analyze(["objects": [["image": "puppet.json"]]], assets)
+  precondition(puppet.status == .partial && puppet.missing == ["Puppet animation"])
+  precondition(
+    Compatibility.analyze(["objects": [["text": "test"]]], assets).status == .unsupported)
+  precondition(Scene.mouseDepth(image, general: general) == CGPoint(x: 1, y: 0.5))
+  let left = CGRect(x: -1200, y: 100, width: 1200, height: 800)
+  precondition(Desktop.normalized(CGPoint(x: -900, y: 500), in: left) == CGPoint(x: 0.25, y: 0.5))
+  precondition(Desktop.normalized(.zero, in: left) == nil)
   guard case .scene(let scene) = project.content else { fatalError() }
   precondition(scene.items[0].texture.images.count == 2 && scene.items[0].texture.duration == 1)
   precondition((try? localFile("../escape", in: root)) == nil)
@@ -96,6 +119,18 @@ try MainActor.assumeIsolated {
   let catalog = Wallpaper.scan([root, root])
   precondition(catalog.items.count == 1 && catalog.issues.isEmpty)
   let entry = catalog.items[0]
+  var reports: [Compatibility.Status] = []
+  Task {
+    for item in [entry, Wallpaper(url: url, title: "Test", type: "Video", movie: url)] {
+      reports.append(await Compatibility.inspect(item).status)
+    }
+  }
+  let scanEnd = Date().addingTimeInterval(5)
+  while reports.count < 2 && Date() < scanEnd {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+  }
+  precondition(reports == [.unknown, .compatible])
+  print("Compatibility analysis and multi-display coordinates passed")
   precondition(entry.id == Wallpaper.key(root.appendingPathComponent("project.json")))
   precondition(entry.matches("test", filter: "Scene", favorites: []))
   precondition(!entry.matches("", filter: "Video", favorites: []))
@@ -258,9 +293,40 @@ try MainActor.assumeIsolated {
     throw Failure("Web title: \(web.web?.title ?? "-"); video loops: \(video.looper!.loopCount)")
   }
   print("Hidden desktop window, WebKit and H.264 loop checks passed")
+  web.setWebInput(motion: true, clicks: false)
+  precondition(web.window.ignoresMouseEvents && web.timer != nil)
+  web.updatePointer(CGPoint(x: screen.frame.midX, y: screen.frame.midY))
+  var moved = false
+  web.web?.evaluateJavaScript(
+    "document.querySelector('canvas').style.transform.includes('translate')"
+  ) {
+    result, _ in moved = result as? Bool == true
+  }
+  let moveEnd = Date().addingTimeInterval(3)
+  while !moved && Date() < moveEnd { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+  precondition(moved)
+  web.setWebInput(motion: false, clicks: true)
+  precondition(!web.window.ignoresMouseEvents && web.timer == nil)
+  web.setWebInput(motion: false, clicks: false)
+  precondition(web.window.ignoresMouseEvents && web.timer == nil)
+  print("Web mouse movement and click mode switching passed")
   wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
   controller.stop()
   RunLoop.current.run(until: Date().addingTimeInterval(1))
   precondition(controller.desktops.isEmpty)
   print("System and display wake recovery and Stop during wake passed")
+  controller.project = try Project(URL(fileURLWithPath: "Aurora.html"))
+  controller.refresh()
+  let clicks = menu.indexOfItem(withTitle: "Enable Web Clicks for 30 Seconds")
+  let motion = menu.indexOfItem(withTitle: "Share Pointer Movement with Web Wallpaper")
+  precondition(clicks >= 0 && motion >= 0 && menu.item(at: clicks)?.isHidden == false)
+  menu.performActionForItem(at: motion)
+  precondition(controller.desktops.allSatisfy { $0.timer != nil && $0.window.ignoresMouseEvents })
+  menu.performActionForItem(at: clicks)
+  precondition(controller.desktops.allSatisfy { !$0.window.ignoresMouseEvents })
+  controller.refresh()
+  precondition(controller.desktops.allSatisfy { $0.window.ignoresMouseEvents })
+  controller.stop()
+  precondition(menu.item(at: clicks)?.isHidden == true && menu.item(at: motion)?.state == .off)
+  print("Web input menu and reset checks passed")
 }

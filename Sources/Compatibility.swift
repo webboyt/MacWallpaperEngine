@@ -1,0 +1,186 @@
+import AVFoundation
+import SwiftUI
+
+struct Compatibility {
+  enum Status: String, CaseIterable {
+    case compatible = "Compatible"
+    case partial = "Partial"
+    case unsupported = "Unsupported"
+    case unknown = "Unknown"
+  }
+
+  let status: Status
+  var supported: [String] = []
+  var missing: [String] = []
+  var note = ""
+
+  // Run outside the main actor. Never instantiate a browser or decode scene textures here.
+  static func inspect(_ item: Wallpaper) async -> Compatibility {
+    do {
+      if item.demo {
+        return Compatibility(status: .compatible, supported: ["Built-in web wallpaper"])
+      }
+      if item.type == "Video" {
+        guard let file = item.movie, FileManager.default.isReadableFile(atPath: file.path) else {
+          return Compatibility(status: .unsupported, missing: ["Missing or invalid movie file"])
+        }
+        let asset = AVURLAsset(url: file)
+        guard try await asset.load(.isPlayable),
+          try await !asset.loadTracks(withMediaType: .video).isEmpty
+        else {
+          return Compatibility(status: .unsupported, missing: ["No playable video track"])
+        }
+        return Compatibility(
+          status: .compatible, supported: ["Playable video track", "Muted looping"])
+      }
+      let info = try json(Data(contentsOf: localFile("project.json", in: item.url)))
+      let name = info["file"] as? String ?? "scene.json"
+      switch item.type {
+      case "Web":
+        let file = try localFile(name, in: item.url)
+        guard FileManager.default.isReadableFile(atPath: file.path) else {
+          return Compatibility(status: .unsupported, missing: ["Missing web entry file"])
+        }
+        return Compatibility(
+          status: .unknown, supported: ["Local web entry found"],
+          note:
+            "Scripts and dependencies can only be verified during playback. Mouse input is optional."
+        )
+      case "Scene":
+        let assets = try Assets(item.url)
+        let scene = try json(assets.read(name, limit: 16 << 20))
+        return analyze(scene, assets, manifest: info)
+      default:
+        return Compatibility(
+          status: .unsupported, missing: ["Unsupported project type: \(item.type)"])
+      }
+    } catch {
+      return Compatibility(status: .unknown, note: error.localizedDescription)
+    }
+  }
+
+  static func analyze(_ scene: JSON, _ assets: Assets, manifest: JSON = [:]) -> Compatibility {
+    let general = scene["general"] as? JSON
+    var supported = Set<String>()
+    var missing = Set<String>()
+    var incomplete = false
+    var layers = 0
+    if (manifest["general"] as? JSON)?["supportsaudioprocessing"] as? Bool == true {
+      missing.insert("Audio response")
+    }
+    func inspectScripts(_ node: Any, depth: Int = 0) {
+      guard depth < 16 else {
+        incomplete = true
+        return
+      }
+      if let dict = node as? JSON {
+        if dict["script"] != nil || dict["scripts"] != nil { missing.insert("SceneScript") }
+        for child in dict.values { inspectScripts(child, depth: depth + 1) }
+      } else if let array = node as? [Any] {
+        for child in array { inspectScripts(child, depth: depth + 1) }
+      }
+    }
+    inspectScripts(scene)
+    for object in scene["objects"] as? [JSON] ?? [] {
+      if Task.isCancelled { return Compatibility(status: .unknown) }
+      if value(object["visible"]) as? Bool == false { continue }
+      if let animations = object["animationlayers"] as? [Any], !animations.isEmpty {
+        missing.insert("Animation layers")
+      }
+      for effect in object["effects"] as? [JSON] ?? [] {
+        if value(effect["visible"]) as? Bool == false { continue }
+        let path = effect["file"] as? String ?? effect["name"] as? String ?? "unnamed"
+        missing.insert("Effect: \(path.prefix(100))")
+      }
+      guard let model = object["image"] as? String else {
+        let types = [
+          "particle": "Particles", "sound": "Scene audio", "text": "Text",
+          "light": "Lighting", "model": "3D models", "video": "Embedded video",
+        ]
+        missing.insert(types.first { object[$0.key] != nil }?.value ?? "Unrecognized scene object")
+        continue
+      }
+      do {
+        let base = try Scene.baseTexture(model, assets, limit: 2 << 20)
+        if base.puppet { missing.insert("Puppet animation") }
+        if base.extraPasses { missing.insert("Additional material passes or textures") }
+        if let shader = base.shader, shader != "genericimage" {
+          missing.insert("Shader: \(shader.prefix(80))")
+        }
+        guard try assets.contains("materials/\(base.name).tex") else {
+          missing.insert("Missing base texture")
+          continue
+        }
+        layers += 1
+        if Scene.mouseDepth(object, general: general) != .zero {
+          supported.insert("Mouse parallax")
+        }
+      } catch {
+        incomplete = true
+        missing.insert("Unreadable image model or material")
+      }
+    }
+    if layers > 0 {
+      supported.insert("Image layers: \(layers)")
+    } else {
+      missing.insert("No usable image layers found")
+    }
+    let status: Status =
+      layers == 0
+      ? (incomplete ? .unknown : .unsupported)
+      : !missing.isEmpty ? .partial : incomplete ? .unknown : .compatible
+    let note =
+      status == .partial
+      ? "Missing effects or layers may leave this scene looking static."
+      : "Based on scene metadata. Texture decoding and final animation are unverified."
+    return Compatibility(
+      status: status, supported: supported.sorted(), missing: missing.sorted(),
+      note: note)
+  }
+}
+
+struct CompatibilityBadge: View {
+  let report: Compatibility
+  @State private var expanded = false
+
+  private var style: (String, Color) {
+    switch report.status {
+    case .compatible: return ("checkmark.circle.fill", .green)
+    case .partial: return ("exclamationmark.triangle.fill", .yellow)
+    case .unsupported: return ("xmark.circle.fill", .red)
+    case .unknown: return ("questionmark.circle.fill", .secondary)
+    }
+  }
+
+  var body: some View {
+    Button {
+      expanded.toggle()
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: style.0).foregroundStyle(style.1)
+        Text(report.status.rawValue)
+        Image(systemName: "info.circle").foregroundStyle(.secondary)
+      }.font(.caption)
+    }
+    .buttonStyle(.plain).help("Show compatibility details")
+    .popover(isPresented: $expanded) {
+      VStack(alignment: .leading, spacing: 10) {
+        Text(report.status.rawValue).font(.headline)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(report.supported, id: \.self) { feature in
+              Label(feature, systemImage: "checkmark.circle").foregroundStyle(.green)
+            }
+            if !report.missing.isEmpty {
+              Text("Unavailable").bold()
+              ForEach(report.missing, id: \.self) { feature in
+                Label(feature, systemImage: "minus.circle")
+              }
+            }
+            if !report.note.isEmpty { Text(report.note).foregroundStyle(.secondary) }
+          }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+        }.frame(maxHeight: 220)
+      }.padding().frame(width: 300)
+    }
+  }
+}

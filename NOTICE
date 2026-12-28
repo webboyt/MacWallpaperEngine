@@ -23,6 +23,8 @@ On 2026-12-28 the port added a persistent menu bar icon visibility setting
 and a library menu for accessing the app while the icon is hidden.
 On 2026-12-28 the port added automatic wallpaper restart after system
 or display wake.
+On 2026-12-28 the port added library compatibility checks and filtering,
+display-aware parallax, optional web mouse input and an interactive Aurora demo.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

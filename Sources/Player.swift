@@ -4,6 +4,10 @@ import ServiceManagement
 import SwiftUI
 import WebKit
 
+private final class WallpaperBrowser: WKWebView {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class Desktop {
   let window: NSWindow
@@ -12,12 +16,17 @@ final class Desktop {
   var timer: Timer?
   var web: WKWebView?
   var moving: [(CALayer, CGPoint, CGPoint)] = []
+  private var lastPointer: CGPoint?
+  private var sendingMove = false
+  private let frame: CGRect
+  private let normalLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
 
   init(_ screen: NSScreen, _ content: Project.Content, show: Bool = true) {
     let rect = screen.frame
+    frame = rect
     window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
     window.setFrame(rect, display: false)
-    window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+    window.level = normalLevel
     window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
     window.ignoresMouseEvents = true
     window.hasShadow = false
@@ -52,32 +61,74 @@ final class Desktop {
         config.userContentController.addUserScript(
           WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
       }
-      let browser = WKWebView(frame: view.bounds, configuration: config)
+      let browser = WallpaperBrowser(frame: view.bounds, configuration: config)
       browser.autoresizingMask = [.width, .height]
       view.addSubview(browser)
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
       moving = scene.render(in: root)
-      if !moving.isEmpty {
-        timer = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
-          MainActor.assumeIsolated {
-            guard let self else { return }
-            let mouse = NSEvent.mouseLocation
-            let dx = min(1, max(-1, (mouse.x - rect.midX) * 2 / rect.width))
-            let dy = min(1, max(-1, (mouse.y - rect.midY) * 2 / rect.height))
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(0.1)
-            for (layer, center, depth) in self.moving {
-              layer.position = CGPoint(
-                x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
-            }
-            CATransaction.commit()
-          }
-        }
-      }
+      if !moving.isEmpty { trackPointer() }
     }
     if show { window.orderFrontRegardless() }
+  }
+
+  static func normalized(_ mouse: CGPoint, in rect: CGRect) -> CGPoint? {
+    guard rect.contains(mouse) else { return nil }
+    return CGPoint(x: (mouse.x - rect.minX) / rect.width, y: (mouse.y - rect.minY) / rect.height)
+  }
+
+  private func trackPointer() {
+    timer = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.updatePointer(NSEvent.mouseLocation) }
+    }
+  }
+
+  func updatePointer(_ mouse: CGPoint) {
+    let point = Self.normalized(mouse, in: frame)
+    guard point != lastPointer else { return }
+    if let web {
+      guard timer?.isValid == true, window.ignoresMouseEvents else { return }
+      guard let point else {
+        lastPointer = nil
+        return
+      }
+      guard !sendingMove, !web.isLoading, web.url?.isFileURL == true else { return }
+      sendingMove = true
+      let script = """
+        const x = \(point.x) * innerWidth, y = Math.min(innerHeight - 1, \(1 - point.y) * innerHeight);
+        const target = document.elementFromPoint(x, y) || document;
+        const options = {clientX:x, clientY:y, bubbles:true, view:window, pointerType:"mouse", isPrimary:true};
+        target.dispatchEvent(new PointerEvent("pointermove", options));
+        target.dispatchEvent(new MouseEvent("mousemove", options));
+        """
+      web.evaluateJavaScript("(() => { \(script) })()") { [weak self] _, _ in
+        self?.sendingMove = false
+      }
+    } else {
+      let dx = (point?.x ?? 0.5) * 2 - 1
+      let dy = (point?.y ?? 0.5) * 2 - 1
+      CATransaction.begin()
+      CATransaction.setAnimationDuration(0.1)
+      for (layer, center, depth) in moving {
+        layer.position = CGPoint(x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
+      }
+      CATransaction.commit()
+    }
+    lastPointer = point
+  }
+
+  func setWebInput(motion: Bool, clicks: Bool) {
+    guard web != nil else { return }
+    timer?.invalidate()
+    timer = nil
+    lastPointer = nil
+    window.ignoresMouseEvents = !clicks
+    window.acceptsMouseMovedEvents = clicks
+    window.level =
+      clicks
+      ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1) : normalLevel
+    if motion && !clicks { trackPointer() }
   }
 
   func close() {
@@ -93,6 +144,14 @@ final class Desktop {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   let settingsMenu = NSMenu()
+  private let motionItem = NSMenuItem(
+    title: "Share Pointer Movement with Web Wallpaper",
+    action: #selector(toggleMotion), keyEquivalent: "")
+  private let clickItem = NSMenuItem(
+    title: "Enable Web Clicks for 30 Seconds",
+    action: #selector(toggleClicks), keyEquivalent: "")
+  private var motion = false
+  private var clickTimeout: Task<Void, Never>?
   private let visibilityItem = NSMenuItem(
     title: "Hide Menu Bar Icon", action: #selector(toggleMenuBarIcon), keyEquivalent: "")
   let label = NSMenuItem()
@@ -140,6 +199,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
+    for item in [motionItem, clickItem] {
+      item.target = self
+      item.isHidden = true
+      menu.addItem(item)
+    }
+    motionItem.toolTip =
+      "Share pointer positions even over other windows until you switch wallpapers."
+    clickItem.toolTip =
+      "Temporarily place the wallpaper over desktop icons. Other apps stay above it."
     action("Stop Wallpaper", #selector(stop))
     menu.addItem(.separator())
     loginItem.target = self
@@ -228,6 +296,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     defaults.set(!status.isVisible, forKey: "hideMenuBarIcon")
   }
 
+  @objc private func toggleMotion() {
+    motion.toggle()
+    updateWebInput()
+  }
+
+  @objc private func toggleClicks() {
+    if let clickTimeout {
+      clickTimeout.cancel()
+      self.clickTimeout = nil
+    } else {
+      clickTimeout = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(30)) } catch { return }
+        self?.clickTimeout = nil
+        self?.updateWebInput()
+      }
+    }
+    updateWebInput()
+  }
+
+  private func updateWebInput() {
+    let clicks = clickTimeout != nil
+    motionItem.isHidden = desktops.first?.web == nil
+    clickItem.isHidden = motionItem.isHidden
+    motionItem.state = motion ? .on : .off
+    clickItem.title = clicks ? "Disable Web Clicks" : "Enable Web Clicks for 30 Seconds"
+    for desktop in desktops { desktop.setWebInput(motion: motion, clicks: clicks) }
+  }
+
   func menuNeedsUpdate(_ menu: NSMenu) {
     visibilityItem.title = status.isVisible ? "Hide Menu Bar Icon" : "Show Menu Bar Icon"
     visibilityItem.toolTip =
@@ -283,6 +379,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func playDemo() { if let demo { open(demo) } }
   @objc func quit() { NSApp.terminate(nil) }
   @objc func stop() {
+    motion = false
     loading?.cancel()
     project = nil
     library.active = nil
@@ -307,6 +404,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
           else { throw Failure("This movie format isn’t playable by AVFoundation. Try H.264 MP4.") }
         }
         guard !Task.isCancelled else { return }
+        motion = false
         project = next
         library.active = Wallpaper.key(url)
         label.title = next.title
@@ -339,6 +437,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func refresh() {
+    clickTimeout?.cancel()
+    clickTimeout = nil
     NSObject.cancelPreviousPerformRequests(
       withTarget: self, selector: #selector(refresh), object: nil)
     for desktop in desktops { desktop.close() }
@@ -346,6 +446,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if let project {
       desktops = NSScreen.screens.map { Desktop($0, project.content, show: showDesktops) }
     }
+    updateWebInput()
   }
   func applicationDidChangeScreenParameters(_ notification: Notification) { refresh() }
 }

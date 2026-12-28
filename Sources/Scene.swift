@@ -186,7 +186,7 @@ struct Texture {
   }
 }
 
-private func value(_ raw: Any?) -> Any? { (raw as? JSON)?["value"] ?? raw }
+func value(_ raw: Any?) -> Any? { (raw as? JSON)?["value"] ?? raw }
 private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
   guard let s = value(raw) as? String else { return fallback }
   let numbers = s.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }.map {
@@ -197,21 +197,41 @@ private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
 }
 
 struct Scene {
+  static func baseTexture(_ model: String, _ assets: Assets, limit: Int = 512 << 20)
+    throws -> (name: String, extraPasses: Bool, shader: String?, puppet: Bool)
+  {
+    let definition = try json(assets.read(model, limit: limit))
+    guard let material = definition["material"] as? String,
+      let passes = try json(assets.read(material, limit: limit))["passes"] as? [JSON],
+      let textures = passes.first?["textures"] as? [Any], let first = textures.first,
+      let name = first as? String ?? (first as? JSON)?["name"] as? String
+    else { throw Failure("No base texture for \(model).") }
+    return (
+      name, passes.count > 1 || textures.count > 1, passes.first?["shader"] as? String,
+      definition["puppet"] is String
+    )
+  }
+
+  static func mouseDepth(_ object: JSON, general: JSON?) -> CGPoint {
+    guard value(general?["cameraparallax"]) as? Bool == true else { return .zero }
+    let amount = value(general?["cameraparallaxamount"]) as? Double ?? 1
+    let influence = value(general?["cameraparallaxmouseinfluence"]) as? Double ?? 1
+    let depth = vector(object["parallaxDepth"], [0, 0])
+    let factor = CGFloat(min(100, max(-100, amount * influence)))
+    return CGPoint(x: depth[0] * factor, y: depth[1] * factor)
+  }
   struct Item {
     let texture: Texture
     let object: JSON
   }
   var items: [Item] = []
   let size: CGSize
-  let parallax: CGFloat
+  let general: JSON?
   var skipped = 0
 
   init(_ scene: JSON, _ assets: Assets) throws {
-    let general = scene["general"] as? JSON
+    general = scene["general"] as? JSON
     let projection = general?["orthogonalprojection"] as? JSON
-    parallax =
-      value(general?["cameraparallax"]) as? Bool == true
-      ? CGFloat(value(general?["cameraparallaxamount"]) as? Double ?? 1) : 0
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
     for object in scene["objects"] as? [JSON] ?? [] {
@@ -221,11 +241,7 @@ struct Scene {
         continue
       }
       do {
-        guard let material = try json(assets.read(model))["material"] as? String,
-          let passes = try json(assets.read(material))["passes"] as? [JSON],
-          let textures = passes.first?["textures"] as? [Any], let first = textures.first,
-          let name = first as? String ?? (first as? JSON)?["name"] as? String
-        else { throw Failure("No base texture for \(model).") }
+        let name = try Self.baseTexture(model, assets).name
         if cache[name] == nil {
           cache[name] = try Texture(assets.read("materials/\(name).tex"))
         }
@@ -275,10 +291,9 @@ struct Scene {
         layer.add(anim, forKey: "sprites")
       }
       root.addSublayer(layer)
-      let depth = vector(obj["parallaxDepth"], [0, 0])
-      if parallax != 0 && (depth[0] != 0 || depth[1] != 0) {
-        moving.append(
-          (layer, layer.position, CGPoint(x: depth[0] * parallax, y: depth[1] * parallax)))
+      let depth = Self.mouseDepth(obj, general: general)
+      if depth != .zero {
+        moving.append((layer, layer.position, depth))
       }
     }
     return moving

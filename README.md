@@ -39,10 +39,17 @@ The downloader doesn’t expand collections or include the commercial shared ass
 
 ## Compatibility
 
+Click the status under a wallpaper for details, or use **Any status** to filter the library. **Compatible** means the checks found no known blockers. **Partial** means some layers or effects may be missing. **Unsupported** means the app found a playback blocker. **Unknown** includes pending checks, unreadable metadata and third-party web projects, whose scripts the library never runs. Scene checks inspect metadata and texture references without decoding every texture. They cannot guarantee the final appearance.
+
+For a trusted web wallpaper, open the menu bar or library gear menu:
+
+- **Share Pointer Movement with Web Wallpaper** forwards pointer positions on each display, even over other apps. This is off by default and resets when you stop or switch wallpapers. Pages can send data over the network. Synthetic mouse and pointer events may not trigger every interaction.
+- **Enable Web Clicks for 30 Seconds** places the web wallpaper above desktop icons, below regular windows. Choose **Disable Web Clicks** to restore icons early. Try Aurora: movement shifts the stars and clicking regenerates them.
+
 | Type | Support |
 | --- | --- |
 | Video | Muted looping with AVFoundation. H.264 MP4 is the safest choice. Formats requiring a separate codec may fail. |
-| Web | Local HTML, CSS and JavaScript in WebKit. Supplies default `applyUserProperties` values on load. No audio spectrum, media integration or mouse clicks. |
+| Web | Local HTML, CSS and JavaScript in WebKit. Supplies default `applyUserProperties` values on load. Optional mouse movement and clicks. No audio spectrum or media integration. |
 | Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation and approximate mouse parallax. Supports raw RGBA, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
 
 Scenes can look static or incomplete. There is no Linux shader pipeline, SceneScript, particle simulation, puppet animation, 3D geometry, embedded video texture playback, text rendering, shared game asset library or effects stack. The menu shows the count of skipped objects; effects within drawn layers are omitted without incrementing that count. Projects with no drawable images return an error.

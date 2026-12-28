@@ -50,16 +50,26 @@ final class Assets {
     }
   }
 
-  func read(_ name: String) throws -> Data {
+  func contains(_ name: String) throws -> Bool {
+    let url = try localFile(name, in: root)
+    let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
+    if let entry = entries[key] { return entry.2 > 0 }
+    return FileManager.default.isReadableFile(atPath: url.path)
+  }
+
+  func read(_ name: String, limit: Int = 512 << 20) throws -> Data {
     let url = try localFile(name, in: root)
     let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
     if let (file, start, size) = entries[key] {
-      guard size <= 512 << 20 else { throw Failure("Asset too large: \(name)") }
+      guard size <= limit else { throw Failure("Asset too large: \(name)") }
       try file.seek(toOffset: start)
       guard let data = try file.read(upToCount: size), data.count == size else {
         throw Failure("Truncated asset: \(name)")
       }
       return data
+    }
+    guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= limit else {
+      throw Failure("Asset too large: \(name)")
     }
     return try Data(contentsOf: url, options: .mappedIfSafe)
   }
@@ -88,7 +98,9 @@ struct Project {
     title = info["title"] as? String ?? url.lastPathComponent
     let ext = url.pathExtension.lowercased()
     let fallback =
-      ["html", "htm"].contains(ext) ? "web" : (["json", "pkg"].contains(ext) ? "scene" : "video")
+      manifest
+      ? "scene"
+      : ["html", "htm"].contains(ext) ? "web" : (["json", "pkg"].contains(ext) ? "scene" : "video")
     let type = (info["type"] as? String)?.lowercased() ?? fallback
     let name =
       info["file"] as? String ?? (ext == "pkg" || manifest ? "scene.json" : url.lastPathComponent)
