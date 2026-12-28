@@ -148,7 +148,7 @@ private func testRain(_ assets: Assets) throws {
   precondition(CGFloat(sprite.height) * cell.scale >= min(50 * scale, 64))
   precondition((cell.color?.alpha ?? 0) + CGFloat(cell.alphaSpeed * cell.lifetime) > 0.35)
   precondition(cell.color?.components?[1] == 0)
-  let material = #"{"passes":[{"blending":"additive","textures":["particle/nature/rain1"]}]}"#
+  let material = #"{"passes":[{"blending":"additive","textures":["missing"]}]}"#
   try Data(material.utf8).write(to: assets.root.appendingPathComponent("materials/shower.json"))
   let shower: JSON = [
     "material": "materials/shower.json",
@@ -175,7 +175,23 @@ private func testRain(_ assets: Assets) throws {
   group.render(in: root, size: root.bounds.size, scale: 1, trails: &trails, remaining: &remaining)
   precondition(root.sublayers!.first!.affineTransform().b < -0.15 && remaining == 64)
   checkDownpour(root)
-  let shaft = #"{"passes":[{"textures":["particle/light/light_shafts_6"]}]}"#
+  // Refraction masks with arbitrary names must preserve the authored direction.
+  for name in ["a", "renamed/b"] {
+    let pass = #"{"passes":[{"combos":{"REFRACT":1},"textures":["\#(name)"]}]}"#
+    try Data(pass.utf8).write(to: assets.root.appendingPathComponent("materials/shower.json"))
+    for angle in [-0.3, 0.0, 0.6] {
+      let object: JSON = ["particle": "downpour.json", "angles": "0 0 \(angle)"]
+      let group = ParticleGroup(object, assets: assets)!
+      precondition(group.downpour && group.sprite == nil)
+      precondition(ParticleGroup(object, assets: assets, preview: true)?.downpour == true)
+      remaining = 128
+      group.render(
+        in: root, size: root.bounds.size, scale: 1, trails: &trails, remaining: &remaining)
+      let transform = root.sublayers!.last!.affineTransform()
+      precondition(abs(atan2(transform.b, transform.a) - angle - atan2(-45.0, 4250.0)) < 0.0001)
+    }
+  }
+  let shaft = #"{"passes":[{"textures":["unknown"]}]}"#
   try Data(shaft.utf8).write(to: assets.root.appendingPathComponent("materials/shower.json"))
   var dust = shower
   dust["initializer"] = [["name": "sizerandom", "max": 500]]
@@ -183,12 +199,15 @@ private func testRain(_ assets: Assets) throws {
     to: assets.root.appendingPathComponent("dust.json"))
   let obj: JSON = ["particle": "dust.json"]
   precondition(ParticleGroup(obj, assets: assets) == nil)
-  precondition(ParticleGroup(obj, assets: assets, preview: true)?.missingAtmosphere == true)
+  precondition(ParticleGroup(obj, assets: assets, preview: true)?.missingLargeSprite == true)
+  let small: JSON = ["particle": "dust.json", "instanceoverride": ["size": 0.04]]
+  precondition(ParticleGroup(small, assets: assets)?.missingLargeSprite == false)
+  precondition(ParticleGroup(small, assets: assets, preview: true)?.missingLargeSprite == false)
   print("Refractive mask exclusion, rain streaks, tint and count passed")
 }
 
 @MainActor
-func checkDownpour(_ root: CALayer) {
+func checkDownpour(_ root: CALayer, fullScreen: Bool = true) {
   let strips = root.sublayers!.map { $0.sublayers!.first!.sublayers!.first! }
   func frame(_ seconds: Double) -> [UInt8] {
     CATransaction.begin()
@@ -212,10 +231,11 @@ func checkDownpour(_ root: CALayer) {
   }
   let first = frame(0)
   let second = frame(1.0 / 30)
+  precondition(first != second, "Rain is missing or stationary")
   for row in 0..<3 {
     let indices = (row * 180 * 960)..<((row + 1) * 180 * 960)
     let changed = indices.filter { abs(Int(first[$0]) - Int(second[$0])) >= 6 }.count
-    precondition(changed > 500, "Rain is missing or stationary")
+    if fullScreen { precondition(changed > 500, "Rain is missing or stationary") }
     print("Downpour band \(row): \(changed) changed pixels")
   }
 }

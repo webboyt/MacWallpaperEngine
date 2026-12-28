@@ -25,9 +25,7 @@ struct ParticleGroup {
   let additive: Bool
   let requiresRefraction: Bool
   let downpour: Bool
-  let rainApproximation: Bool
-  var rainAngle: CGFloat?
-  let missingAtmosphere: Bool
+  let missingLargeSprite: Bool
 
   // Additive textures often store light intensity in RGB with an opaque black
   // background. Keep premultiplied RGB intact while removing unused coverage.
@@ -74,17 +72,6 @@ struct ParticleGroup {
     // The first texture of a refractive pass is a coverage mask, never a color sprite.
     requiresRefraction = number((pass?["combos"] as? JSON)?["REFRACT"], 0) != 0
     let texture = (pass?["textures"] as? [Any])?.first as? String
-    let name = texture?.lowercased() ?? ""
-    // Only substitute falling rain, never general refraction or splash masks.
-    let velocity = (data["initializer"] as? [JSON])?.first {
-      $0["name"] as? String == "velocityrandom"
-    }
-    rainApproximation =
-      requiresRefraction && name.hasSuffix("/rain")
-      && vector(velocity?["max"], [0, 0])[1] < 0 && vector(velocity?["min"], [0, 0])[1] < 0
-      && pointerIDs.isEmpty && emitters.allSatisfy { number($0["distancemax"], 0) > 0 }
-    guard preview || !requiresRefraction || rainApproximation else { return nil }
-    downpour = name == "particle/nature/rain1" || rainApproximation
     if !preview, !requiresRefraction, let texture,
       let image = try? Texture(assets.read("materials/\(texture).tex", limit: 8 << 20)).images
         .first,
@@ -94,16 +81,44 @@ struct ParticleGroup {
     } else {
       sprite = nil
     }
-    let large = (data["initializer"] as? [JSON] ?? []).contains {
-      $0["name"] as? String == "sizerandom" && number($0["max"], 0) >= 128
-    }
-    missingAtmosphere =
-      large
-      && (name.hasPrefix("particle/smoke/") || name.hasPrefix("particle/light/")
-        || name == "particle/halo")
-      && (preview
-        ? (try? assets.contains("materials/\(texture ?? "").tex")) != true : sprite == nil)
-    guard preview || !missingAtmosphere else { return nil }
+    let unavailable =
+      preview
+      ? texture.map { (try? assets.contains("materials/\($0).tex")) != true } ?? true
+      : sprite == nil
+    let initial = data["initializer"] as? [JSON] ?? []
+    let renderers = data["renderer"] as? [JSON] ?? []
+    // Approximate only dense, broad sheets of fast falling sprites. Point
+    // splashes, cursor effects and slow drifting particles retain their own paths.
+    let velocity = initial.first { $0["name"] as? String == "velocityrandom" }
+    let high = vector(velocity?["max"], [0, 0])
+    let low = vector(velocity?["min"], high)
+    let lifetime = number(
+      initial.first { $0["name"] as? String == "lifetimerandom" }?["max"], 1, 0.05...15)
+    downpour =
+      (requiresRefraction || unavailable) && pointerIDs.isEmpty
+      && renderers.first?["name"] as? String == "sprite"
+      && high[1] < 0 && low[1] < 0 && -(high[1] + low[1]) > abs(high[0] + low[0])
+      && -(high[1] + low[1]) * lifetime / 2 >= 256
+      && number(data["maxcount"], 128) >= 16
+      && emitters.allSatisfy { spec in
+        let extent = Self.extent(spec)
+        return abs(extent[0]) >= 128 && number(spec["rate"], 30) * lifetime >= 16
+      }
+    guard preview || !requiresRefraction || downpour else { return nil }
+    let overrides = object["instanceoverride"] as? JSON
+    let width =
+      number(initial.first { $0["name"] as? String == "sizerandom" }?["max"], 12, 1...4096)
+      * number(overrides?["size"], 1, 0...10) * min(10, abs(vector(object["scale"], [1, 1])[0]))
+    missingLargeSprite =
+      width >= 128 && unavailable && !requiresRefraction && !downpour
+      && pointerIDs.isEmpty && !renderers.contains { $0["name"] as? String == "spritetrail" }
+    guard preview || !missingLargeSprite else { return nil }
+  }
+
+  private static func extent(_ spec: JSON) -> [CGFloat] {
+    let spread = vector(spec["directions"], [1, 1])
+    let distance = number(spec["distancemax"], 0, 0...8192)
+    return vector(spec["distancemax"], [distance * abs(spread[0]), distance * abs(spread[1])])
   }
 
   func tracks(_ emitter: JSON) -> Bool {
@@ -230,10 +245,7 @@ struct ParticleGroup {
         layer.compositingFilter = "screenBlendMode"
       }
       let offset = vector(spec["origin"], [0, 0])
-      let spread = vector(spec["directions"], [1, 1])
-      let distance = number(spec["distancemax"], 0, 0...8192)
-      let extent = vector(
-        spec["distancemax"], [distance * abs(spread[0]), distance * abs(spread[1])])
+      let extent = Self.extent(spec)
       layer.emitterPosition = CGPoint(
         x: root.bounds.midX + (origin[0] - size.width / 2 + offset[0] * zoom[0]) * scale,
         y: root.bounds.midY + (origin[1] - size.height / 2 + offset[1] * zoom[1]) * scale)
@@ -274,7 +286,7 @@ struct ParticleGroup {
       cell.yAcceleration = gravity[1] * factor
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
-      if rainApproximation && (!falling || cell.velocity == 0 || layer.emitterSize.width == 0) {
+      if downpour && (!falling || cell.velocity == 0 || layer.emitterSize.width == 0) {
         continue
       }
       if falling, downpour, !linked, layer.emitterSize.width > 0, cell.velocity > 0 {
@@ -282,12 +294,11 @@ struct ParticleGroup {
         remaining = max(0, remaining - max(0, 64 - budget))
         var source = layer.emitterPosition
         var distance = min(16384, cell.velocity * CGFloat(cell.lifetime))
-        if rainApproximation {
-          if let rainAngle { cell.emissionLongitude = rainAngle - .pi / 2 }
-          // Distributed rain starts throughout the emitter, not just at its center.
-          let radius = min(8192, abs(extent[1]) * verticalScale)
-          source.y += radius
-          distance = max(distance, radius * 2)
+        // Distributed rain starts throughout the emitter, not just at its center.
+        let radius = min(8192, abs(extent[1]) * verticalScale)
+        source.y += radius
+        distance = max(distance, radius * 2)
+        if requiresRefraction {
           cell.color = color.copy(alpha: alpha * 0.22)
         }
         rainStrip(

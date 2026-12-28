@@ -146,29 +146,21 @@ func testEffects(_ assets: Assets) throws {
     let description = try json(local.read("scene.json"))
     let scene = try Scene(description, local)
     let groups = scene.particles.values.flatMap { $0 }
-    if ["2172298197", "2397296288"].contains(folder.lastPathComponent) {
+    let showers = groups.filter(\.downpour)
+    if !showers.isEmpty {
       let rain = CALayer()
       rain.frame = CGRect(origin: .zero, size: scene.size)
       var trails = [CAEmitterLayer]()
       var remaining = 2048
-      for group in groups where group.downpour {
+      for group in showers {
         group.render(in: rain, size: scene.size, scale: 1, trails: &trails, remaining: &remaining)
       }
-      precondition(rain.sublayers?.count == (folder.lastPathComponent == "2172298197" ? 2 : 1))
-      if folder.lastPathComponent == "2397296288" {
-        let field = rain.sublayers![0]
-        let top = field.convert(CGPoint(x: 0, y: 100), to: rain)
-        let bottom = field.convert(.zero as CGPoint, to: rain)
-        let drift = (bottom.x - top.x) / (top.y - bottom.y)
-        precondition(abs(drift - 0.125) < 0.01)
-        print("Neon & Rain: \(drift * 40) pixels right per 40 down")
-      }
-      checkDownpour(rain)
+      if rain.sublayers != nil { checkDownpour(rain, fullScreen: false) }
     }
     let report = Compatibility.analyze(description, local)
     if report.missing.contains("Particle refraction (skipped)") {
       precondition(
-        !groups.contains { $0.requiresRefraction && !$0.rainApproximation } && scene.skipped > 0)
+        !groups.contains { $0.requiresRefraction && !$0.downpour } && scene.skipped > 0)
       print("Refractive particle masks excluded from \(folder.lastPathComponent)")
     }
     let trails = groups.filter { $0.emitters.contains(where: $0.tracks) }

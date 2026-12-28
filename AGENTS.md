@@ -40,6 +40,8 @@ Keep UI and window lifecycle on the main actor. Do expensive loading, indexing a
 
 ## Playback and state
 
+- **Fix the renderer for all wallpapers.** Never edit downloaded wallpapers or add per-wallpaper overrides to playback or compatibility checks. Do not identify projects by Workshop ID, title, folder, asset names, hashes or distinctive parameter combinations. Follow shared format semantics, authored transforms and material settings. Use conservative, documented fallbacks for unsupported features. Reproduce regressions with synthetic fixtures and verify that renaming assets leaves behavior unchanged. Installed wallpapers are read-only integration inputs; apply the same checks regardless of identity.
+
 - Video uses muted `AVQueuePlayer`/`AVPlayerLooper` with aspect fill. H.264 MP4 is the safest test. Format support follows AVFoundation.
 - Web uses a nonpersistent `WKWebView`, project-scoped local read access and default `applyUserProperties` values. Web content can execute JavaScript and contact remote servers. Browsing thumbnails must never execute projects. Keep Steam login storage isolated from wallpapers.
 - Web pointer sharing is opt-in per playback. Native web clicks temporarily raise the wallpaper above desktop icons for 30 seconds. Restore click-through on timeout, refresh and project changes.

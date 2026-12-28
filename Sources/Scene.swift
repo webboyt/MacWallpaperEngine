@@ -257,18 +257,8 @@ struct Scene {
       if value(object["visible"]) as? Bool == false { continue }
       guard let model = object["image"] as? String else {
         if object["particle"] is String, groupCount < 64,
-          var group = ParticleGroup(object, assets: assets)
+          let group = ParticleGroup(object, assets: assets)
         {
-          // Neon & Rain: the painted streaks drift right 5 pixels per 40 down.
-          // The original refractive emitter's rotation alone is much steeper.
-          if group.rainApproximation, items.count == 1,
-            items.first?.object["image"] as? String == "models/villa neon morado.json",
-            object["particle"] as? String
-              == "particles/workshop/2251009624/Rain_down_pour_x_copy1.json",
-            abs(vector(object["angles"], [0, 0, 0])[2] - 0.47297) < 0.0001
-          {
-            group.rainAngle = atan(5.0 / 40)
-          }
           groupCount += 1
           particles[items.count, default: []].append(group)
           continue
