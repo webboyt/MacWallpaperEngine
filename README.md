@@ -1,6 +1,10 @@
 # Mac Wallpaper Engine
 
+> **AI disclosure:** This macOS port is a completely AI-generated project. AI generated all work specific to the port, including the code, interface, artwork, tests, build scripts and documentation, under human direction. The existing [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) code and the GNU GPL license text come from their original authors.
+
 A partial Apple Silicon port of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine). Runs local wallpapers in click-through windows behind desktop icons. The same project plays on every connected display, cropped to fill. Quitting reveals your usual macOS wallpaper.
+
+**License: [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`).** This independent adaptation was modified on **2026-12-28**. Original linux-wallpaperengine code © Almamu and contributors. See [NOTICE](NOTICE) for credits and changes. This software comes **without warranty**, to the extent permitted by law.
 
 ## Run
 
@@ -50,7 +54,7 @@ Use an Apple Silicon Mac, macOS 13 or newer, and a current Xcode or Command Line
 open build/MacWallpaperEngine.app
 ```
 
-`scripts/release.sh` performs a clean build and creates `build/MacWallpaperEngine-arm64.zip` alongside the app. For an incremental app-only build, run `./scripts/build.sh`. Both scripts initialize the upstream submodule if needed and check the bundled icon, architecture and signature. The icon is generated from `Artwork/Logo.svg`. Plain `make` still builds a development copy at the repository root.
+`scripts/release.sh` performs a clean build and creates `build/MacWallpaperEngine-arm64.zip` and `build/MacWallpaperEngine-source.tar.gz` alongside the app. For an incremental app-only build, run `./scripts/build.sh`. Both scripts initialize the upstream submodule if needed and check the bundled icon, architecture and signature. The icon is generated from `Artwork/Logo.svg`. Plain `make` still builds a development copy at the repository root.
 
 The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement, Spaces, or real Workshop content.
 
@@ -63,4 +67,8 @@ open build/MacWallpaperEngine.app --args 1234567890
 
 ## Source and license
 
-GPLv3; see [LICENSE](LICENSE). The `upstream` submodule pins linux-wallpaperengine at `a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe`. The build links its C++ `PackageParser` and logger with a bounded binary reader in `Sources/Archive.cpp`. `Project.swift` and `Scene.swift` adapt the upstream project, scene, material and texture parsing logic. `Player.swift` replaces Linux desktop and playback services with AppKit, AVFoundation, WebKit and Core Animation. Metal decompresses BC textures on load.
+You may use, modify and redistribute this project under the [GNU General Public License, version 3](LICENSE). The `upstream` submodule pins [linux-wallpaperengine at a0ddce5](https://github.com/Almamu/linux-wallpaperengine/tree/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe). Its [packaging](https://github.com/Almamu/linux-wallpaperengine/blob/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe/packaging/archlinux/PKGBUILD#L9) specifies `GPL-3.0-only`.
+
+**Get the matching source:** Choose **License & Source…** from the app’s menu bar, or open `MacWallpaperEngine.app/Contents/Resources/`. The app contains `LICENSE.txt`, `NOTICE.txt` and `MacWallpaperEngine-source.tar.gz`. Extract the archive into an empty directory and run `./scripts/build.sh` there. It includes the upstream source files needed for this build, so no Git checkout or submodule download is required.
+
+**Publishing releases:** Upload the matching `MacWallpaperEngine-source.tar.gz` beside `MacWallpaperEngine-arm64.zip` at no extra charge and keep it available while offering the binary. GitHub’s automatic source ZIP can omit submodule contents. Preserve copyright, license and warranty notices, and record further changes and their dates in `NOTICE`. Rebuild the source archive for each modified release. See [GPLv3 sections 4–6](LICENSE) for the full redistribution terms.

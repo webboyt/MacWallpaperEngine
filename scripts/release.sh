@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 make APP=build/MacWallpaperEngine.app clean
 ./scripts/build.sh
 archive=build/MacWallpaperEngine-arm64.zip
+cp build/MacWallpaperEngine.app/Contents/Resources/MacWallpaperEngine-source.tar.gz build/
 ditto -c -k --keepParent --norsrc build/MacWallpaperEngine.app "$archive"
 unzip -tq "$archive"
-echo "Packaged $PWD/$archive"
+echo "Publish $PWD/$archive alongside $PWD/build/MacWallpaperEngine-source.tar.gz"

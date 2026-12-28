@@ -1,0 +1,33 @@
+Mac Wallpaper Engine — attribution and modification notice
+SPDX-License-Identifier: GPL-3.0-only
+
+Original work: linux-wallpaperengine
+Copyright © Almamu and the linux-wallpaperengine contributors
+https://github.com/Almamu/linux-wallpaperengine
+Revision: a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe
+Contributors: https://github.com/Almamu/linux-wallpaperengine/graphs/contributors
+
+Modified 2026-12-28 for Mac Wallpaper Engine
+https://github.com/webboyt/MacWallpaperEngine
+
+The macOS port was entirely AI-generated under human direction. The build
+uses the original C++ PackageParser and Log implementations and supporting
+headers from the upstream revision above, unchanged. The port supplies a
+bounded binary reader and adapts project, material, scene and texture parsing.
+It implements desktop integration and playback with AppKit, AVFoundation,
+WebKit, Core Animation and Metal. It adds a SwiftUI library, Steam Workshop
+integration, artwork, tests, build scripts and release packaging.
+
+You may copy, redistribute and modify this work under the GNU General Public
+License version 3 only, as published by the Free Software Foundation.
+The full terms are in LICENSE (LICENSE.txt in the app). The app includes
+its corresponding source in Contents/Resources/MacWallpaperEngine-source.tar.gz.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+for more details.
+
+SteamCMD is an optional external tool. Valve's software, the commercial
+Wallpaper Engine application and third-party Workshop items are not bundled
+with this project. Their respective licenses apply separately.
