@@ -161,7 +161,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       """
     alert.addButton(withTitle: "Read License")
     alert.addButton(withTitle: "Show Source on GitHub")
-    alert.addButton(withTitle: "Show Bundled Source & Notices")
     alert.addButton(withTitle: "Close")
     NSApp.activate(ignoringOtherApps: true)
     let response = alert.runModal()
@@ -169,14 +168,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       NSWorkspace.shared.open(URL(string: "https://github.com/webboyt/MacWallpaperEngine")!)
       return
     }
-    guard let resources = Bundle.main.resourceURL else { return }
-    if response == .alertFirstButtonReturn {
-      NSWorkspace.shared.open(resources.appendingPathComponent("LICENSE.txt"))
-    } else if response == .alertThirdButtonReturn {
-      NSWorkspace.shared.activateFileViewerSelecting([
-        resources.appendingPathComponent("MacWallpaperEngine-source.tar.gz"),
-        resources.appendingPathComponent("NOTICE.txt"),
-      ])
+    if response == .alertFirstButtonReturn,
+      let license = Bundle.main.url(forResource: "LICENSE", withExtension: "txt")
+    {
+      NSWorkspace.shared.open(license)
     }
   }
 

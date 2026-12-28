@@ -17,8 +17,8 @@ bounded binary reader and adapts project, material, scene and texture parsing.
 It implements desktop integration and playback with AppKit, AVFoundation,
 WebKit, Core Animation and Metal. It adds a SwiftUI library, Steam Workshop
 integration, artwork, tests, build scripts and release packaging.
-On 2026-12-28 the License & Source dialog gained a link to the GitHub
-repository alongside access to the bundled source and notices.
+On 2026-12-28 the License & Source dialog gained a GitHub link and the
+separate button for bundled source and notices was removed.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.
