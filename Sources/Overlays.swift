@@ -130,15 +130,19 @@ final class ClockLayer {
   }
 }
 
-// A rope connects successive control-point samples. Use a bounded number of
-// rounded strokes so the oldest part can fade independently of the head.
+// A rope connects successive control-point samples. Group the path by age
+// so the oldest part can fade independently of the head.
 @MainActor
 final class PointerRope {
   private let lifetime: Double
   private let width: CGFloat
   private var samples: [(point: CGPoint, time: Double)] = []
   private let container = CALayer()
-  private var strokes = [CAShapeLayer]()
+  private var strokes = [[CAShapeLayer]]()
+  private static let ageSteps = 16
+  private static let profile: [(width: CGFloat, alpha: CGFloat)] = [
+    (1.8, 0.08), (1.38, 0.18), (1, 0.32), (0.68, 0.44), (0.36, 0.56),
+  ]
 
   init(
     in root: CALayer, width: CGFloat, lifetime: Double, color: CGColor, gain: CGFloat,
@@ -149,22 +153,25 @@ final class PointerRope {
     container.frame = root.bounds
     if additive { container.compositingFilter = "screenBlendMode" }
     let rgb = color.components ?? [1, 1, 1, 1]
-    let core = CGColor(
+    let bright = CGColor(
       red: min(1, rgb[0] * gain), green: min(1, rgb[1] * gain),
       blue: min(1, rgb[2] * gain), alpha: color.alpha)
-    for _ in 0..<16 {
-      let stroke = CAShapeLayer()
-      stroke.frame = container.bounds
-      stroke.fillColor = nil
-      stroke.strokeColor = core
-      stroke.lineCap = .round
-      stroke.lineJoin = .round
-      stroke.shadowColor = color
-      stroke.shadowRadius = self.width
-      stroke.shadowOffset = .zero
-      stroke.shadowOpacity = 0.85
-      container.addSublayer(stroke)
-      strokes.append(stroke)
+    // Concentric strokes approximate a soft brush without blurring the desktop.
+    for i in 0..<Self.ageSteps {
+      let strength = 1 - CGFloat(i) / CGFloat(Self.ageSteps)
+      let bands = Self.profile.map { band in
+        let stroke = CAShapeLayer()
+        stroke.frame = container.bounds
+        stroke.fillColor = nil
+        let tint = band.width > 1 ? color : bright
+        stroke.strokeColor = tint.copy(alpha: color.alpha * band.alpha)
+        stroke.lineWidth = self.width * sqrt(strength) * band.width
+        stroke.opacity = Float(strength * strength)
+        stroke.lineJoin = .round
+        container.addSublayer(stroke)
+        return stroke
+      }
+      strokes.append(bands)
     }
     root.addSublayer(container)
   }
@@ -175,7 +182,7 @@ final class PointerRope {
     if let point {
       if samples.last?.point == point {
         samples[samples.count - 1].time = time
-        if samples.count == 1 && strokes.allSatisfy({ $0.path == nil }) { return }
+        if samples.count == 1 && strokes.allSatisfy({ $0.first?.path == nil }) { return }
       } else {
         samples.append((point, time))
       }
@@ -184,19 +191,40 @@ final class PointerRope {
       samples.removeAll()
     }
     var paths = [Int: CGMutablePath]()
-    for (a, b) in zip(samples, samples.dropFirst()) where a.point != b.point {
+    // Round each turn locally. Stop at half the adjacent segment so short
+    // movements cannot overshoot, and always draw to the latest pointer.
+    func near(_ corner: CGPoint, toward other: CGPoint) -> CGPoint {
+      let dx = other.x - corner.x
+      let dy = other.y - corner.y
+      let t = min(0.5, width * 2.5 / max(1, hypot(dx, dy)))
+      return CGPoint(x: corner.x + dx * t, y: corner.y + dy * t)
+    }
+    var start = samples.first?.point ?? .zero
+    for j in samples.indices.dropFirst() {
+      let a = samples[j - 1]
+      let b = samples[j].point
       let i = min(
         strokes.count - 1, max(0, Int((time - a.time) / lifetime * Double(strokes.count))))
       let path = paths[i] ?? CGMutablePath()
-      if path.isEmpty { path.move(to: a.point) }
-      path.addLine(to: b.point)
+      if path.isEmpty { path.move(to: start) }
+      if j + 1 < samples.count {
+        path.addLine(to: near(b, toward: a.point))
+        start = near(b, toward: samples[j + 1].point)
+        path.addQuadCurve(to: start, control: b)
+      } else {
+        path.addLine(to: b)
+      }
       paths[i] = path
     }
-    for (i, stroke) in strokes.enumerated() {
-      let strength = 1 - CGFloat(i) / CGFloat(strokes.count)
-      stroke.path = paths[i]
-      stroke.opacity = Float(strength * strength)
-      stroke.lineWidth = width * sqrt(strength)
+    let head = paths.keys.min()
+    for (i, bands) in strokes.enumerated() {
+      let path = paths[i]?.copy()
+      if path == nil && bands.first?.path == nil { continue }
+      // Round caps on every segment would overlap and leave bright dots.
+      for stroke in bands {
+        stroke.path = path
+        stroke.lineCap = i == head ? .round : .butt
+      }
     }
   }
 }

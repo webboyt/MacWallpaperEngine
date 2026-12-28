@@ -56,6 +56,7 @@ On 2026-12-28 the port kept clock layers inside the visible scene and each
 display's usable desktop area in both fill and fit modes.
 On 2026-12-28 the port corrected cursor ripple force masks, recognized both
 water texture orders using TEX addressing flags and strengthened pointer wakes.
+On 2026-12-28 the port softened pointer trail edges and rounded sharp turns.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

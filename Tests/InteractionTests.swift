@@ -215,5 +215,32 @@ private func testOverlays(_ assets: Assets) throws {
   line.update(nil, time: 1.6)
   line.update(CGPoint(x: 400, y: 90), time: 1.7)
   precondition(strokes.allSatisfy { $0.path == nil })
-  print("Clock formatting, connected pointer trail, fade and display exit passed")
+  testSoftTrail()
+  print("Clock formatting, soft pointer trail, rounded turns, fade and display exit passed")
+}
+
+@MainActor
+private func testSoftTrail() {
+  let root = CALayer()
+  root.frame = CGRect(x: 0, y: 0, width: 128, height: 128)
+  let rope = PointerRope(
+    in: root, width: 8, lifetime: 1, color: CGColor(red: 1, green: 0.5, blue: 0.2, alpha: 1),
+    gain: 2, additive: true)
+  rope.update(CGPoint(x: 8, y: 64), time: 0)
+  rope.update(CGPoint(x: 96, y: 64), time: 0.02)
+  rope.update(CGPoint(x: 96, y: 112), time: 0.04)
+  let context = CGContext(
+    data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 512,
+    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+  root.render(in: context)
+  let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+  func alpha(_ x: Int, _ y: Int) -> Int { Int(bytes[(127 - y) * 512 + x * 4 + 3]) }
+  let profile = (0...9).map { alpha(32, 64 + $0) }
+  precondition(profile[0] > 180 && profile[9] == 0)
+  for (inner, outer) in zip(profile, profile.dropFirst()) {
+    precondition(inner >= outer && inner - outer < 100, "Hard trail edge: \(profile)")
+  }
+  // The curve cuts inside the right-angle turn but still reaches the pointer.
+  precondition(alpha(91, 69) > 150 && alpha(96, 64) < 60)
+  precondition(alpha(96, 112) > 150)
 }
