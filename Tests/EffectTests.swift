@@ -146,20 +146,21 @@ func testEffects(_ assets: Assets) throws {
     let description = try json(local.read("scene.json"))
     let scene = try Scene(description, local)
     let groups = scene.particles.values.flatMap { $0 }
-    if folder.lastPathComponent == "2172298197" {
+    if ["2172298197", "2397296288"].contains(folder.lastPathComponent) {
       let rain = CALayer()
       rain.frame = CGRect(origin: .zero, size: scene.size)
       var trails = [CAEmitterLayer]()
       var remaining = 2048
-      for group in groups {
+      for group in groups where group.downpour {
         group.render(in: rain, size: scene.size, scale: 1, trails: &trails, remaining: &remaining)
       }
-      precondition(rain.sublayers?.count == 2)
+      precondition(rain.sublayers?.count == (folder.lastPathComponent == "2172298197" ? 2 : 1))
       checkDownpour(rain)
     }
     let report = Compatibility.analyze(description, local)
     if report.missing.contains("Particle refraction (skipped)") {
-      precondition(!groups.contains(where: \.requiresRefraction) && scene.skipped > 0)
+      precondition(
+        !groups.contains { $0.requiresRefraction && !$0.rainApproximation } && scene.skipped > 0)
       print("Refractive particle masks excluded from \(folder.lastPathComponent)")
     }
     let trails = groups.filter { $0.emitters.contains(where: $0.tracks) }

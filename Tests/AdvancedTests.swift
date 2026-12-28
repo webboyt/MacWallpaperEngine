@@ -175,6 +175,15 @@ private func testRain(_ assets: Assets) throws {
   group.render(in: root, size: root.bounds.size, scale: 1, trails: &trails, remaining: &remaining)
   precondition(root.sublayers!.first!.affineTransform().b < -0.15 && remaining == 64)
   checkDownpour(root)
+  let shaft = #"{"passes":[{"textures":["particle/light/light_shafts_6"]}]}"#
+  try Data(shaft.utf8).write(to: assets.root.appendingPathComponent("materials/shower.json"))
+  var dust = shower
+  dust["initializer"] = [["name": "sizerandom", "max": 500]]
+  try JSONSerialization.data(withJSONObject: dust).write(
+    to: assets.root.appendingPathComponent("dust.json"))
+  let obj: JSON = ["particle": "dust.json"]
+  precondition(ParticleGroup(obj, assets: assets) == nil)
+  precondition(ParticleGroup(obj, assets: assets, preview: true)?.missingAtmosphere == true)
   print("Refractive mask exclusion, rain streaks, tint and count passed")
 }
 

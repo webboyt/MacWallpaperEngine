@@ -91,7 +91,13 @@ struct Compatibility {
       if !(object["image"] is String),
         let group = ParticleGroup(object, assets: assets, preview: true)
       {
-        if group.requiresRefraction {
+        if group.missingAtmosphere {
+          missing.insert("Missing atmospheric particle textures (skipped)")
+          continue
+        }
+        if group.rainApproximation {
+          supported.insert("Rain without refraction (approximate)")
+        } else if group.requiresRefraction {
           missing.insert("Particle refraction (skipped)")
           continue
         }
