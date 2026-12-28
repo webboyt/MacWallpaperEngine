@@ -105,10 +105,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var loading: Task<Void, Never>?
   private let loader = DispatchQueue(label: "local.macwallpaperengine.load", qos: .userInitiated)
   let defaults: UserDefaults
+  private let showDesktops: Bool
   let demo = Bundle.main.url(forResource: "Aurora", withExtension: "html")
 
-  init(defaults: UserDefaults = .standard) {
+  init(defaults: UserDefaults = .standard, showDesktops: Bool = true) {
     self.defaults = defaults
+    self.showDesktops = showDesktops
     super.init()
     status.isVisible = !defaults.bool(forKey: "hideMenuBarIcon")
   }
@@ -151,6 +153,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     configureMenu()
+    observeWake(on: NSWorkspace.shared.notificationCenter)
     if let arg = CommandLine.arguments.dropFirst().first, !arg.hasPrefix("-") {
       if arg.allSatisfy(\.isNumber) {
         let paths = Workshop.roots.map { $0.appendingPathComponent(arg) }
@@ -321,10 +324,28 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       }
     }
   }
-  func refresh() {
+  func observeWake(on center: NotificationCenter) {
+    for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+      center.addObserver(self, selector: #selector(didWake(_:)), name: name, object: nil)
+    }
+  }
+
+  @objc private func didWake(_ notification: Notification) {
+    guard project != nil else { return }
+    // System and display wake can arrive together while displays are reconnecting.
+    NSObject.cancelPreviousPerformRequests(
+      withTarget: self, selector: #selector(refresh), object: nil)
+    perform(#selector(refresh), with: nil, afterDelay: 0.75)
+  }
+
+  @objc func refresh() {
+    NSObject.cancelPreviousPerformRequests(
+      withTarget: self, selector: #selector(refresh), object: nil)
     for desktop in desktops { desktop.close() }
     desktops.removeAll()
-    if let project { desktops = NSScreen.screens.map { Desktop($0, project.content) } }
+    if let project {
+      desktops = NSScreen.screens.map { Desktop($0, project.content, show: showDesktops) }
+    }
   }
   func applicationDidChangeScreenParameters(_ notification: Notification) { refresh() }
 }

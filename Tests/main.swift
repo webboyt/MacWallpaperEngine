@@ -206,7 +206,7 @@ try MainActor.assumeIsolated {
   let suite = "MenuVisibilityTest.\(UUID().uuidString)"
   let preferences = UserDefaults(suiteName: suite)!
   defer { preferences.removePersistentDomain(forName: suite) }
-  let controller = App(defaults: preferences)
+  let controller = App(defaults: preferences, showDesktops: false)
   controller.configureMenu()
   let menu = controller.settingsMenu
   controller.menuNeedsUpdate(menu)
@@ -229,11 +229,26 @@ try MainActor.assumeIsolated {
   gallery.frame = NSRect(x: 0, y: 0, width: 960, height: 660)
   gallery.layoutSubtreeIfNeeded()
   print("Library discovery, filtering and SwiftUI layout passed")
-  let video = Desktop(screen, try Project(url).content, show: false)
+  let wakeCenter = NotificationCenter()
+  controller.observeWake(on: wakeCenter)
+  controller.project = try Project(url)
+  controller.refresh()
+  defer { controller.stop() }
+  for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+    let previous = controller.desktops[0]
+    previous.player?.pause()
+    wakeCenter.post(name: name, object: nil)
+    let deadline = Date().addingTimeInterval(4)
+    while controller.desktops.first === previous && Date() < deadline {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+    precondition(controller.desktops.count == NSScreen.screens.count)
+    precondition(controller.desktops[0] !== previous && previous.looper?.status == .cancelled)
+  }
+  let video = controller.desktops[0]
   let web = Desktop(screen, try Project(URL(fileURLWithPath: "Aurora.html")).content, show: false)
   defer {
     web.close()
-    video.close()
   }
   let end = Date().addingTimeInterval(12)
   while Date() < end && (web.web?.title != "Aurora" || video.looper!.loopCount < 1) {
@@ -243,4 +258,9 @@ try MainActor.assumeIsolated {
     throw Failure("Web title: \(web.web?.title ?? "-"); video loops: \(video.looper!.loopCount)")
   }
   print("Hidden desktop window, WebKit and H.264 loop checks passed")
+  wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+  controller.stop()
+  RunLoop.current.run(until: Date().addingTimeInterval(1))
+  precondition(controller.desktops.isEmpty)
+  print("System and display wake recovery and Stop during wake passed")
 }
