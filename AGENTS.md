@@ -55,6 +55,10 @@ Wallpaper Engine app ID: `431960`. Default search roots:
 
 ## Build and verification
 
+**Do not build the app locally unless the user explicitly requests a build.** The only exception is a temporary build needed for testing. This includes `make test`, which also builds the app. Prefer checks that do not require a build when they suffice.
+
+For test-only builds, use an isolated temporary directory so existing builds stay untouched. After testing, even on failure, remove the temporary app and all build artifacts you created. Never delete or overwrite pre-existing user files or builds. Keep a local build only when the user requested it.
+
 Run commands from the repository root on Apple Silicon with current Xcode or Command Line Tools. Choose checks appropriate to the change.
 
 | Command | Purpose |
