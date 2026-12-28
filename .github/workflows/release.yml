@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      revision:
+        description: Optional full SHA of a mainline commit to rebuild
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -23,10 +28,18 @@ jobs:
         name: Find new mainline commits
         env:
           BEFORE: ${{ github.event.before }}
+          REQUESTED: ${{ inputs.revision }}
         shell: bash
         run: |
           # A push may contain several commits. Treat a merged PR as one mainline change.
-          if [[ -n "$BEFORE" ]] && git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA" 2>/dev/null; then
+          if [[ -n "$REQUESTED" ]]; then
+            # Never let a dispatch run arbitrary branch code on the self-hosted Mac.
+            if ! [[ "$REQUESTED" =~ ^[0-9a-f]{40}$ ]] || ! git rev-list --first-parent "$GITHUB_SHA" | grep -Fx "$REQUESTED" >/dev/null; then
+              echo "::error::Supply a full commit SHA from the first-parent history of main."
+              exit 1
+            fi
+            revisions=$REQUESTED
+          elif [[ -n "$BEFORE" ]] && git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA" 2>/dev/null; then
             revisions=$(git rev-list --reverse --first-parent "$BEFORE..$GITHUB_SHA")
           else
             # Manual run, new branch or rewritten history: build the tip only.
@@ -87,6 +100,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          HISTORICAL_RELEASE_TOKEN: ${{ secrets.HISTORICAL_RELEASE_TOKEN }}
           GH_REPO: ${{ github.repository }}
           REVISION: ${{ matrix.revision }}
         shell: bash
@@ -100,7 +114,34 @@ jobs:
           head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')
           latest=false
           if [[ "$REVISION" == "$head" ]]; then latest=true; fi
-          gh release create "$tag" --target "$REVISION" --latest="$latest" \
+
+          # An existing tag must resolve to the exact build, even for annotated tags.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag")
+          target=(--target "$REVISION")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<<"$refs" >/dev/null; then
+            tagged=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq '.sha')
+            if [[ "$tagged" != "$REVISION" ]]; then
+              echo "::error::Tag $tag points to $tagged, expected $REVISION."
+              exit 1
+            fi
+            target=(--verify-tag)
+          elif [[ "$REVISION" != "$head" ]]; then
+            # GitHub requires Workflows: write when a new tag's target adds or
+            # changes workflow files relative to main. GITHUB_TOKEN cannot get it.
+            current=$(gh api "repos/$GH_REPO/contents/.github/workflows?ref=$head")
+            historical=$(gh api "repos/$GH_REPO/contents/.github/workflows?ref=$REVISION")
+            if jq -e -s '.[0] as $main | any(.[1][]; . as $file |
+                all($main[]; .path != $file.path or .sha != $file.sha))' \
+                <<<"$current $historical" >/dev/null; then
+              if [[ -z "$HISTORICAL_RELEASE_TOKEN" ]]; then
+                echo "::warning::Release deferred: $REVISION differs from main in .github/workflows. The verified build is available as release-$REVISION for 7 days."
+                echo "To publish, manually create tag \`$tag\` at \`$REVISION\` and dispatch this workflow on main with that full SHA." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              export GH_TOKEN="$HISTORICAL_RELEASE_TOKEN"
+            fi
+          fi
+          gh release create "$tag" "${target[@]}" --latest="$latest" \
             --title "Mac Wallpaper Engine · $tag" \
             --notes "Apple Silicon · macOS 13+ · ad hoc signed, not notarized.
 
