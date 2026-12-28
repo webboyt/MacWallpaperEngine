@@ -18,6 +18,8 @@ final class Desktop {
   var moving: [(CALayer, CGPoint, CGPoint)] = []
   private var surfaces = [EffectSurface]()
   var trails = [CAEmitterLayer]()
+  private var scripts = [ScriptLayer]()
+  private let startTime = CACurrentMediaTime()
   weak var audio: SceneAudio?
   private var lastPointer: CGPoint?
   private var sendingMove = false
@@ -70,8 +72,11 @@ final class Desktop {
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
-      moving = scene.render(in: root, surfaces: &surfaces, trails: &trails)
-      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty { trackPointer() }
+      moving = scene.render(in: root, surfaces: &surfaces, trails: &trails, scripts: &scripts)
+      if !scripts.isEmpty { updatePointer(NSEvent.mouseLocation) }
+      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty || !scripts.isEmpty {
+        trackPointer()
+      }
     }
     if show { window.orderFrontRegardless() }
   }
@@ -89,8 +94,15 @@ final class Desktop {
 
   func updatePointer(_ mouse: CGPoint) {
     let point = Self.normalized(mouse, in: frame)
-    if !surfaces.isEmpty, let root = window.contentView?.layer {
+    if !surfaces.isEmpty || !scripts.isEmpty, let root = window.contentView?.layer {
       let local = point.map { CGPoint(x: $0.x * frame.width, y: $0.y * frame.height) }
+      if !scripts.isEmpty {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let time = CACurrentMediaTime() - startTime
+        for script in scripts { script.update(local, root: root, time: time) }
+        CATransaction.commit()
+      }
       let level = audio?.level ?? 0
       for surface in surfaces { surface.draw(mouse: local, root: root, level: level) }
     }
@@ -152,6 +164,7 @@ final class Desktop {
     timer?.invalidate()
     for surface in surfaces { surface.stop() }
     surfaces.removeAll()
+    scripts.removeAll()
     for trail in trails { trail.removeFromSuperlayer() }
     trails.removeAll()
     player?.pause()
@@ -165,6 +178,8 @@ final class Desktop {
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   let settingsMenu = NSMenu()
+  private let propertiesItem = NSMenuItem(
+    title: "Wallpaper Settings…", action: #selector(editProperties), keyEquivalent: "")
   private let motionItem = NSMenuItem(
     title: "Share Pointer Movement with Web Wallpaper",
     action: #selector(toggleMotion), keyEquivalent: "")
@@ -223,7 +238,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
-    for item in [motionItem, clickItem, audioItem] {
+    for item in [propertiesItem, motionItem, clickItem, audioItem] {
       item.target = self
       item.isHidden = true
       menu.addItem(item)
@@ -447,13 +462,37 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     label.title = "No wallpaper"
     refresh()
   }
-  func open(_ url: URL) {
+  @objc private func editProperties() {
+    guard let project, !project.settings.fields.isEmpty else { return }
+    let draft = PropertyDraft(project.settings)
+    let alert = NSAlert()
+    alert.messageText = "Wallpaper Settings"
+    alert.informativeText =
+      "\(project.title)\nApplying settings reloads this wallpaper. Some controls require unsupported effects."
+    alert.addButton(withTitle: "Apply")
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "Reset to Defaults")
+    let editor = NSHostingView(rootView: PropertyEditor(draft: draft))
+    editor.frame.size = editor.fittingSize
+    alert.accessoryView = editor
+    NSApp.activate(ignoringOtherApps: true)
+    let response = alert.runModal()
+    guard self.project?.source == project.source else { return }
+    if response == .alertFirstButtonReturn { open(project.source, edits: draft.edits) }
+    if response == .alertThirdButtonReturn { open(project.source, edits: [:]) }
+  }
+
+  func open(_ url: URL) { open(url, edits: nil) }
+
+  func open(_ url: URL, edits: JSON?) {
     loading?.cancel()
+    let key = Project.settingsKey(url)
+    let saved = edits ?? defaults.dictionary(forKey: key) ?? [:]
     loading = Task {
       do {
         let next: Project = try await withCheckedThrowingContinuation { result in
           loader.async {
-            result.resume(with: Result { try Project(url) })
+            result.resume(with: Result { try Project(url, overrides: saved) })
           }
         }
         try Task.checkCancellation()
@@ -467,6 +506,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         motion = false
         stopAudio()
         project = next
+        if edits != nil {
+          if next.settings.overrides.isEmpty {
+            defaults.removeObject(forKey: key)
+          } else {
+            defaults.set(next.settings.overrides, forKey: key)
+          }
+        }
         library.active = Wallpaper.key(url)
         label.title = next.title
         if case .scene(let scene) = next.content {
@@ -508,6 +554,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       desktops = NSScreen.screens.map { Desktop($0, project.content, show: showDesktops) }
     }
     for desktop in desktops { desktop.audio = audio }
+    propertiesItem.isHidden = project?.settings.fields.isEmpty ?? true
     audioItem.isHidden = true
     if case .scene(let scene) = project?.content {
       audioItem.isHidden = !scene.items.contains { $0.effects?.reactive == true }

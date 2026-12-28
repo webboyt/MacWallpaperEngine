@@ -41,8 +41,10 @@ struct Compatibility {
         guard FileManager.default.isReadableFile(atPath: file.path) else {
           return Compatibility(status: .unsupported, missing: ["Missing web entry file"])
         }
+        var support = ["Local web entry found"]
+        if !WallpaperSettings(info).fields.isEmpty { support.append("Wallpaper settings") }
         return Compatibility(
-          status: .unknown, supported: ["Local web entry found"],
+          status: .unknown, supported: support,
           note:
             "Scripts and dependencies can only be verified during playback. Mouse input is optional."
         )
@@ -59,9 +61,12 @@ struct Compatibility {
     }
   }
 
-  static func analyze(_ scene: JSON, _ assets: Assets, manifest: JSON = [:]) -> Compatibility {
+  static func analyze(_ rawScene: JSON, _ assets: Assets, manifest: JSON = [:]) -> Compatibility {
+    let settings = WallpaperSettings(manifest, scene: rawScene)
+    let scene = settings.resolve(rawScene)
     let general = scene["general"] as? JSON
     var supported = Set<String>()
+    if !settings.fields.isEmpty { supported.insert("Wallpaper settings") }
     var missing = Set<String>()
     var incomplete = false
     var layers = 0
@@ -72,14 +77,27 @@ struct Compatibility {
       supported.insert("Bloom (per image)")
       approximate = true
     }
-    func inspectScripts(_ node: Any, depth: Int = 0) {
+    var scriptBudget = 128
+    func inspectScripts(_ node: Any, depth: Int = 0, recognized: Bool = false) {
       guard depth < 16 else {
         incomplete = true
         return
       }
       if let dict = node as? JSON {
-        if dict["script"] != nil || dict["scripts"] != nil { missing.insert("SceneScript") }
-        for child in dict.values { inspectScripts(child, depth: depth + 1) }
+        if (!recognized && dict["script"] is String) || dict["scripts"] != nil {
+          missing.insert("SceneScript")
+        }
+        for (key, child) in dict {
+          let parsed =
+            depth == 2 && dict["image"] is String && scriptBudget > 0
+            && SceneScript.keys.contains(key) && SceneScript(child, key: key) != nil
+          if parsed {
+            scriptBudget -= 1
+            supported.insert("SceneScript (limited)")
+            approximate = true
+          }
+          inspectScripts(child, depth: depth + 1, recognized: parsed)
+        }
       } else if let array = node as? [Any] {
         for child in array { inspectScripts(child, depth: depth + 1) }
       }
@@ -87,7 +105,11 @@ struct Compatibility {
     inspectScripts(scene)
     for object in scene["objects"] as? [JSON] ?? [] {
       if Task.isCancelled { return Compatibility(status: .unknown) }
-      if value(object["visible"]) as? Bool == false { continue }
+      if value(object["visible"]) as? Bool == false
+        && SceneScript(object["visible"], key: "visible") == nil
+      {
+        continue
+      }
       if !(object["image"] is String),
         let group = ParticleGroup(object, assets: assets, preview: true)
       {
@@ -191,7 +213,7 @@ struct Compatibility {
       : !missing.isEmpty || approximate ? .partial : incomplete ? .unknown : .compatible
     let note =
       approximate
-      ? "Approximate rendering. Custom shaders, scripts and advanced physics are unavailable."
+      ? "Approximate rendering. Only a subset of SceneScript is supported. Custom shaders and advanced physics are unavailable."
       : status == .partial
         ? "Missing effects or layers may leave this scene looking static."
         : "Based on scene metadata. Texture decoding and final animation are unverified."

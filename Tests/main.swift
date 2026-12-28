@@ -77,6 +77,7 @@ try MainActor.assumeIsolated {
   let project = try Project(root)
   let assets = try Assets(root)
   try testEffects(assets)
+  try testInteraction(assets)
   let packed = try json(assets.read("scene.json"))
   precondition(Compatibility.analyze(packed, assets).status == .compatible)
   let image: JSON = [

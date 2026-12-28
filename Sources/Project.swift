@@ -83,10 +83,19 @@ struct Project {
   }
   let content: Content
   let title: String
+  let settings: WallpaperSettings
+  let source: URL
+  static func settingsKey(_ input: URL) -> String {
+    let url = input.resolvingSymlinksInPath()
+    return "wallpaperSettings."
+      + (url.lastPathComponent.lowercased() == "project.json"
+      ? url.deletingLastPathComponent() : url).path
+  }
   static let workshop = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content/431960")
 
-  init(_ input: URL) throws {
+  init(_ input: URL, overrides: JSON = [:]) throws {
+    source = input
     let url = input.resolvingSymlinksInPath()
     var directory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else {
@@ -107,17 +116,21 @@ struct Project {
     let file = try localFile(name, in: root)
     switch type {
     case "video", "web":
+      settings = WallpaperSettings(type == "video" ? [:] : info, overrides: overrides)
       guard FileManager.default.isReadableFile(atPath: file.path) else {
         throw Failure("Missing \(name)")
       }
       if type == "video" {
         content = .video(file)
       } else {
-        content = .web(file, root, (info["general"] as? JSON)?["properties"] as? JSON ?? [:])
+        content = .web(file, root, settings.properties)
       }
     case "scene":
       let assets = try Assets(root)
-      content = .scene(try Scene(json(assets.read(name)), assets))
+      let scene = try json(assets.read(name))
+      settings = WallpaperSettings(info, overrides: overrides, scene: scene)
+      content = .scene(
+        try Scene(settings.resolve(scene), assets, properties: settings.values))
     default: throw Failure("Unsupported wallpaper type: \(type)")
     }
   }

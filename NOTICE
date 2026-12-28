@@ -46,6 +46,10 @@ light and halo textures and approximated falling rain without refraction.
 On 2026-12-28 the port aligned the Neon & Rain overlay with the painted rain.
 On 2026-12-28 the port removed that wallpaper-specific override and switched
 particle fallbacks to shared emitter, motion and material properties.
+On 2026-12-28 the port added per-project settings, scene property bindings,
+a restricted SceneScript interpreter and per-display image-layer hover events.
+It also added masked iris tracking and independent cursor ripple controls.
+Oversized scene inputs are scaled to retain interactions within Metal upload limits.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

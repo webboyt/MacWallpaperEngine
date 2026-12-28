@@ -7,7 +7,7 @@ struct SceneEffect {
   enum Kind: Int {
     case water = 1
     case waves, flow, swing, breathe, fire, shake, spin, scroll, transform, distort
-    case pulse, bloom, rays
+    case pulse, bloom, rays, cursorRipple, iris
   }
   static let limit = 8
   private static let builtins: [String: Kind] = [
@@ -17,6 +17,7 @@ struct SceneEffect {
     "shake": .shake, "spin": .spin, "scroll": .scroll, "texturescroll": .scroll,
     "transform": .transform, "distortion": .distort, "distort": .distort,
     "pulse": .pulse, "bloom": .bloom, "godrays": .rays, "lightshafts": .rays,
+    "cursorripple": .cursorRipple, "iris": .iris,
   ]
   let name: String
   let kind: Kind
@@ -56,6 +57,7 @@ struct SceneEffect {
     }
     let texture = masks.first { $0.contains("masks/") } ?? masks.first
     mask = texture.map { "materials/\($0).tex" }
+    if kind == .iris && mask == nil { return nil }
     func scalar(_ key: String, _ fallback: Float) -> Float {
       let number =
         (constants[key] as? NSNumber)?.floatValue
@@ -64,13 +66,15 @@ struct SceneEffect {
       return max(-100, min(100, number))
     }
     func pair(_ key: String, _ fallback: SIMD2<Float>) -> SIMD2<Float> {
+      if constants[key] is NSNumber { return SIMD2(repeating: scalar(key, fallback.x)) }
       if let text = constants[key] as? String {
         let xy = text.split(whereSeparator: \.isWhitespace).prefix(2).compactMap { Float($0) }
         if xy.count == 2 && xy.allSatisfy({ abs($0) < 100 }) { return SIMD2(xy[0], xy[1]) }
       }
       return constants[key] is NSNumber ? SIMD2(repeating: scalar(key, fallback.x)) : fallback
     }
-    let strength = scalar("strength", scalar("ripplestrength", scalar("amount", 0.25)))
+    let strength = scalar(
+      "strength", scalar("ripplestrength", scalar("amount", kind == .cursorRipple ? 1 : 0.25)))
     let speed = scalar("speed", scalar("animationspeed", kind == .transform ? 0 : 0.35))
     let direction = scalar("direction", scalar("scrolldirection", 0))
     let center = pair("center", SIMD2(repeating: 0.5))
@@ -105,6 +109,7 @@ private let effectSource = """
                       constant float4 *params [[buffer(0)]],
                       constant float4 &frame [[buffer(1)]],
                       constant float4 &touch [[buffer(2)]],
+                      constant float2 &cursor [[buffer(3)]],
                       uint2 p [[thread_position_in_grid]]) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());
@@ -120,6 +125,11 @@ private let effectSource = """
       float2 axis = float2(cos(b.x), sin(b.x)), q = uv - c.xy;
       float2 warped = uv;
       switch (int(a.x)) {
+        case \(SceneEffect.Kind.iris.rawValue):
+          warped -= (cursor-0.5f)*clamp(c.zw,-2.0f,2.0f)*0.02f;
+          break;
+        case \(SceneEffect.Kind.cursorRipple.rawValue):
+          break;
         case \(SceneEffect.Kind.pulse.rawValue): {
           float pulse = params[i*5+4].x != 0 ? audio : 0.5f + 0.5f*sin(t);
           glow += weight*amp*pulse*b.rgb*0.5f;
@@ -183,7 +193,7 @@ private let effectSource = """
           warped += amp*0.045f*sin(uv.yx*18+t+cos(uv.xy*11-t));
           break;
       }
-      if (int(a.x) <= \(SceneEffect.Kind.flow.rawValue) && touch.z < 0.65f) {
+      if (params[i*5+4].y != 0 && touch.z < 0.65f) {
         float2 delta = (uv-touch.xy)*float2(frame.z,1);
         float r = length(delta), wave = r-touch.z*0.16f;
         float2 origin = a.w > 0 ? masks[i].sample(linearSampler,touch.xy).rg : float2(1);
@@ -191,7 +201,7 @@ private let effectSource = """
         if (int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0)
           activity = saturate(length(origin*2-1)*8)*saturate(length(map*2-1)*8);
         float2 offset = delta/max(r,0.001f)/float2(frame.z,1);
-        offset *= activity*weight*sin(wave*180)*exp(-wave*wave*1400)*(1-touch.z/0.65f)*0.0018f;
+        offset *= params[i*5+4].y*activity*weight*sin(wave*180)*exp(-wave*wave*1400)*(1-touch.z/0.65f)*0.0018f;
         // Overlapping water passes should not multiply the pointer displacement.
         if (dot(offset,offset) > dot(ripple,ripple)) ripple = offset;
       }
@@ -219,9 +229,14 @@ final class EffectGPU: Sendable {
   }
 
   func upload(_ image: CGImage) -> MTLTexture? {
-    let w = image.width
-    let h = image.height
-    guard w <= 8192, h <= 8192, w * h <= 16_777_216,
+    // Keep normalized mask and pointer coordinates intact on large scene images.
+    // Fit within the existing per-upload limits without dropping every interaction.
+    let width = Double(image.width)
+    let height = Double(image.height)
+    let scale = min(1, 8192 / max(width, height), sqrt(16_777_216 / (width * height)))
+    let w = max(1, Int(width * scale))
+    let h = max(1, Int(height * scale))
+    guard
       let context = CGContext(
         data: nil, width: w, height: h, bitsPerComponent: 8,
         bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
@@ -256,7 +271,13 @@ struct EffectStack: @unchecked Sendable {
     _ object: JSON, image: CGImage, assets: Assets, budget: Int = 256 << 20, general: JSON? = nil,
     puppet path: String? = nil
   ) {
-    var effects = (object["effects"] as? [JSON] ?? []).compactMap(SceneEffect.init)
+    let definitions = object["effects"] as? [JSON] ?? []
+    // An explicit pointer pass, even if disabled, owns the interaction switch.
+    let explicitRipple = definitions.contains {
+      ($0["file"] as? String)?.lowercased().replacingOccurrences(of: "\\", with: "/")
+        == "effects/cursorripple/effect.json"
+    }
+    var effects = definitions.compactMap(SceneEffect.init)
     if value(general?["bloom"]) as? Bool == true {
       let constants: JSON = [
         "strength": number(general?["bloomstrength"], 1),
@@ -306,7 +327,15 @@ struct EffectStack: @unchecked Sendable {
       {
         animated = true
       }
-      if [.water, .waves, .flow].contains(effect.kind) { interactive = true }
+      if effect.kind == .cursorRipple {
+        params[params.count - 1].y = min(2, max(0, effect.parameters[0].y))
+        interactive = true
+      } else if !explicitRipple && [.water, .waves, .flow].contains(effect.kind) {
+        params[params.count - 1].y = 1
+        interactive = true
+      } else if effect.kind == .iris {
+        interactive = true
+      }
     }
     guard !params.isEmpty || renderer != nil else { return nil }
     self.gpu = gpu
@@ -319,7 +348,10 @@ struct EffectStack: @unchecked Sendable {
     bytes = used
   }
 
-  func encode(to output: MTLTexture, time: Float, touch: SIMD4<Float>, level: Float = 0)
+  func encode(
+    to output: MTLTexture, time: Float, touch: SIMD4<Float>, level: Float = 0,
+    cursor: SIMD2<Float> = SIMD2(repeating: 0.5)
+  )
     -> MTLCommandBuffer?
   {
     guard let command = gpu.queue.makeCommandBuffer() else { return nil }
@@ -339,6 +371,8 @@ struct EffectStack: @unchecked Sendable {
     var touch = touch
     encoder.setBytes(&frame, length: 16, index: 1)
     encoder.setBytes(&touch, length: 16, index: 2)
+    var cursor = cursor
+    encoder.setBytes(&cursor, length: 8, index: 3)
     encoder.dispatchThreads(
       MTLSize(width: output.width, height: output.height, depth: 1),
       threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
@@ -405,11 +439,16 @@ final class EffectSurface {
       }
     }
     let touch = SIMD4(ripple.x, ripple.y, time - ripple.z, 0)
+    let uv = mouse.flatMap {
+      Desktop.normalized(surface.convert($0, from: root), in: surface.bounds)
+    }
+    let cursor = SIMD2(Float(uv?.x ?? 0.5), Float(1 - (uv?.y ?? 0.5)))
     busy = true
     let source = DrawableSource(surface)
     Self.worker.async { [weak self, source, stack] in
       guard let drawable = source.next(),
-        let command = stack.encode(to: drawable.texture, time: time, touch: touch, level: level)
+        let command = stack.encode(
+          to: drawable.texture, time: time, touch: touch, level: level, cursor: cursor)
       else {
         DispatchQueue.main.async { [weak self] in self?.busy = false }
         return

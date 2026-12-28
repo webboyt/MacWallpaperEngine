@@ -238,23 +238,36 @@ struct Scene {
     let texture: Texture
     let object: JSON
     let effects: EffectStack?
+    let scripts: [String: SceneScript]
   }
   var items: [Item] = []
   var particles: [Int: [ParticleGroup]] = [:]
   var lights: [JSON] = []
   let size: CGSize
   let general: JSON?
+  let properties: JSON
   var skipped = 0
 
-  init(_ scene: JSON, _ assets: Assets) throws {
+  init(_ scene: JSON, _ assets: Assets, properties: JSON = [:]) throws {
+    self.properties = properties
     general = scene["general"] as? JSON
     let projection = general?["orthogonalprojection"] as? JSON
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
     var effectBudget = 256 << 20
     var groupCount = 0
+    var scriptBudget = 128
     for object in scene["objects"] as? [JSON] ?? [] {
-      if value(object["visible"]) as? Bool == false { continue }
+      var scripts = [String: SceneScript]()
+      if object["image"] is String {
+        for key in SceneScript.keys where scriptBudget > 0 {
+          if let script = SceneScript(object[key], key: key) {
+            scripts[key] = script
+            scriptBudget -= 1
+          }
+        }
+      }
+      if value(object["visible"]) as? Bool == false && scripts["visible"] == nil { continue }
       guard let model = object["image"] as? String else {
         if object["particle"] is String, groupCount < 64,
           let group = ParticleGroup(object, assets: assets)
@@ -284,7 +297,7 @@ struct Scene {
             general: general, puppet: base.puppet)
           : nil
         effectBudget -= effects?.bytes ?? 0
-        items.append(Item(texture: texture, object: object, effects: effects))
+        items.append(Item(texture: texture, object: object, effects: effects, scripts: scripts))
       } catch {
         skipped += 1
         reason = error.localizedDescription
@@ -300,7 +313,10 @@ struct Scene {
   }
 
   @MainActor
-  func render(in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer])
+  func render(
+    in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer],
+    scripts: inout [ScriptLayer]
+  )
     -> [(CALayer, CGPoint, CGPoint)]
   {
     let scale = max(root.bounds.width / size.width, root.bounds.height / size.height)
@@ -344,7 +360,11 @@ struct Scene {
         surfaces.append(EffectSurface(effects, parent: layer, image: image))
       }
       let depth = Self.mouseDepth(obj, general: general)
-      if depth != .zero {
+      if !item.scripts.isEmpty {
+        scripts.append(
+          ScriptLayer(
+            layer, item: item, properties: properties, size: size, scale: scale, depth: depth))
+      } else if depth != .zero {
         moving.append((layer, layer.position, depth))
       }
     }

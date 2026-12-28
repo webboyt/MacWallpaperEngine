@@ -12,14 +12,18 @@ func testEffects(_ assets: Assets) throws {
     pixels.append(255)
   }
   let source = try Texture.image(pixels, format: 0, width: 64, height: 64)
-  func render(_ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0) throws -> Data {
+  func render(
+    _ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0,
+    cursor: SIMD2<Float> = SIMD2(repeating: 0.5)
+  ) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
       width: 64, height: 64, mipmapped: false)
     desc.storageMode = .shared
     desc.usage = [.shaderWrite, .renderTarget]
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
-    let command = stack.encode(to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level)!
+    let command = stack.encode(
+      to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level, cursor: cursor)!
     command.commit()
     command.waitUntilCompleted()
     if let error = command.error { throw error }
@@ -104,6 +108,27 @@ func testEffects(_ assets: Assets) throws {
   let oneRipple = try render(single, 0, 0.1)
   let twoRipples = try render(double, 0, 0.1)
   precondition(oneRipple == twoRipples)
+  var pointer: JSON = [
+    "file": "effects/cursorripple/effect.json", "passes": [["textures": ["masks/test"]]],
+  ]
+  let enabled = EffectStack(["effects": [water, pointer]], image: source, assets: assets)!
+  pointer["visible"] = false
+  let disabled = EffectStack(["effects": [water, pointer]], image: source, assets: assets)!
+  let on = try render(enabled, 0, 0.1)
+  let off = try render(disabled, 0, 0.1)
+  precondition(on != off && enabled.interactive && !disabled.interactive)
+  let iris: JSON = [
+    "file": "effects/iris/effect.json",
+    "passes": [["textures": ["masks/test"], "constantshadervalues": ["scale": 0.7]]],
+  ]
+  let eyes = EffectStack(["effects": [iris]], image: source, assets: assets)!
+  let wide = try Texture.image(
+    Data(repeating: 255, count: 10000 * 4 * 4), format: 0, width: 10000, height: 4)
+  let scaled = EffectStack(["effects": [iris]], image: wide, assets: assets)
+  precondition(scaled?.interactive == true)
+  let left = try render(eyes, 0, cursor: SIMD2(0, 0.5))
+  let right = try render(eyes, 0, cursor: SIMD2(1, 0.5))
+  precondition(left.prefix(32) == right.prefix(32) && left != right)
   let masked: JSON = [
     "file": "effects/swing/effect.json", "passes": [["textures": ["masks/test"]]],
   ]
@@ -144,7 +169,12 @@ func testEffects(_ assets: Assets) throws {
     let folder = URL(fileURLWithPath: path)
     let local = try Assets(folder)
     let description = try json(local.read("scene.json"))
-    let scene = try Scene(description, local)
+    let manifest = (try? json(local.read("project.json"))) ?? [:]
+    let settings = WallpaperSettings(manifest, scene: description)
+    let scene = try Scene(settings.resolve(description), local, properties: settings.values)
+    print(
+      "\(folder.lastPathComponent): \(settings.fields.count) controls, \(scene.items.reduce(0) { $0 + $1.scripts.count }) scripted properties"
+    )
     let groups = scene.particles.values.flatMap { $0 }
     let showers = groups.filter(\.downpour)
     if !showers.isEmpty {
@@ -157,7 +187,7 @@ func testEffects(_ assets: Assets) throws {
       }
       if rain.sublayers != nil { checkDownpour(rain, fullScreen: false) }
     }
-    let report = Compatibility.analyze(description, local)
+    let report = Compatibility.analyze(description, local, manifest: manifest)
     if report.missing.contains("Particle refraction (skipped)") {
       precondition(
         !groups.contains { $0.requiresRefraction && !$0.downpour } && scene.skipped > 0)
