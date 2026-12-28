@@ -160,14 +160,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       You may modify and redistribute this software under GNU GPL version 3. It comes without warranty to the extent permitted by law.
       """
     alert.addButton(withTitle: "Read License")
-    alert.addButton(withTitle: "Show Source & Notices")
+    alert.addButton(withTitle: "Show Source on GitHub")
+    alert.addButton(withTitle: "Show Bundled Source & Notices")
     alert.addButton(withTitle: "Close")
     NSApp.activate(ignoringOtherApps: true)
     let response = alert.runModal()
+    if response == .alertSecondButtonReturn {
+      NSWorkspace.shared.open(URL(string: "https://github.com/webboyt/MacWallpaperEngine")!)
+      return
+    }
     guard let resources = Bundle.main.resourceURL else { return }
     if response == .alertFirstButtonReturn {
       NSWorkspace.shared.open(resources.appendingPathComponent("LICENSE.txt"))
-    } else if response == .alertSecondButtonReturn {
+    } else if response == .alertThirdButtonReturn {
       NSWorkspace.shared.activateFileViewerSelecting([
         resources.appendingPathComponent("MacWallpaperEngine-source.tar.gz"),
         resources.appendingPathComponent("NOTICE.txt"),
