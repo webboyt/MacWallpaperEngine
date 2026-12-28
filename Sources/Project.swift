@@ -57,6 +57,20 @@ final class Assets {
     return FileManager.default.isReadableFile(atPath: url.path)
   }
 
+  // Inspect texture metadata without loading or decoding a full library asset.
+  func header(_ name: String, length: Int) throws -> Data {
+    let url = try localFile(name, in: root)
+    let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
+    if let (file, start, size) = entries[key] {
+      guard size >= length else { throw Failure("Truncated header: \(name)") }
+      try file.seek(toOffset: start)
+      return try file.read(upToCount: length) ?? Data()
+    }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    return try file.read(upToCount: length) ?? Data()
+  }
+
   func read(_ name: String, limit: Int = 512 << 20) throws -> Data {
     let url = try localFile(name, in: root)
     let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()

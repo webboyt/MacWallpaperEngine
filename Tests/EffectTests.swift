@@ -14,7 +14,8 @@ func testEffects(_ assets: Assets) throws {
   let source = try Texture.image(pixels, format: 0, width: 64, height: 64)
   func render(
     _ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0,
-    cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = []
+    cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = [],
+    touchX: Float = 0.5
   ) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
@@ -23,7 +24,7 @@ func testEffects(_ assets: Assets) throws {
     desc.usage = [.shaderWrite, .renderTarget]
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
     let command = stack.encode(
-      to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level, cursor: cursor,
+      to: target, time: t, touch: SIMD4(touchX, 0.5, age, 0), level: level, cursor: cursor,
       history: history)!
     command.commit()
     command.waitUntilCompleted()
@@ -88,10 +89,12 @@ func testEffects(_ assets: Assets) throws {
     if stack.interactive {
       let touched = try render(stack, 0.37, 0.35)
       precondition(touched != second, name)
-      let settled = try render(stack, 0.37, 0.7)
+      let fading = try render(stack, 0.37, 0.8)
+      precondition(fading != second, name)
+      let settled = try render(stack, 0.37, 1)
       precondition(settled == second, name)
       let peak = zip(touched, second).map { abs(Int($0) - Int($1)) }.max()!
-      precondition(peak <= 32, "Pointer distortion too strong for \(name): \(peak)")
+      precondition((40...95).contains(peak), "Unexpected water response for \(name): \(peak)")
     }
   }
   let mask = assets.root.appendingPathComponent("materials/masks/test.tex")
@@ -108,6 +111,23 @@ func testEffects(_ assets: Assets) throws {
   let normalA = try render(mappedStack, 0)
   let normalB = try render(mappedStack, 0.38)
   precondition(normalA != normalB && normalA.prefix(32) == normalB.prefix(32))
+  // A clamped coverage texture and a tiling normal can appear in either order.
+  // Use arbitrary names outside the usual mask and effect directories.
+  let coverage = assets.root.appendingPathComponent("materials/edge.tex")
+  let clamped = Data("TEXV0005\0TEXI0001\0".utf8) + words([9, 2, 2, 1, 2, 1, 0])
+  try (clamped + body).write(to: coverage)
+  try (header + body).write(to: assets.root.appendingPathComponent("materials/tile.tex"))
+  for slots in [["tile", "edge"], ["edge", "tile"]] {
+    let pass: JSON = ["textures": [NSNull(), slots[0], slots[1]]]
+    let effect: JSON = ["file": "effects/waterripple/effect.json", "passes": [pass]]
+    let binding = SceneEffect(effect, assets: assets)!
+    precondition(binding.mask == "materials/edge.tex" && binding.normal == "materials/tile.tex")
+    let stack = EffectStack(["effects": [effect]], image: source, assets: assets)!
+    let ambient = try render(stack, 0.38)
+    let dry = try render(stack, 0.38, 0.1, touchX: 0.1)
+    let wet = try render(stack, 0.38, 0.1, touchX: 0.9)
+    precondition(ambient == normalB && dry == ambient && wet != ambient)
+  }
   let water: JSON = [
     "file": "effects/waterripple/effect.json",
     "passes": [["textures": ["masks/test"], "constantshadervalues": ["strength": 0]]],
@@ -128,6 +148,36 @@ func testEffects(_ assets: Assets) throws {
   precondition(wake != on)
   let off = try render(disabled, 0, 0.1)
   precondition(on != off && enabled.interactive && !disabled.interactive)
+  // Use the coordinate ramps to measure displacement independently of the
+  // alternating blue stripes. The simulation mask blocks the white half.
+  func cursorStack(_ texture: String, strength: Float = 1) -> EffectStack {
+    let pass: JSON = ["textures": [NSNull(), texture]]
+    let settings: JSON = ["constantshadervalues": ["ripplestrength": strength]]
+    let effect: JSON = ["file": "effects/cursorripple/effect.json", "passes": [pass, settings]]
+    return EffectStack(["effects": [effect]], image: source, assets: assets)!
+  }
+  let force = cursorStack("masks/test")
+  let rest = try render(force, 0)
+  let active = try render(force, 0, 0.15, touchX: 0.2)
+  let blocked = try render(force, 0, 0.15, touchX: 0.8)
+  let muted = try render(cursorStack("masks/test", strength: 0), 0, 0.15, touchX: 0.2)
+  precondition(blocked == rest && muted == rest)
+  let displacement = stride(from: 2, to: rest.count, by: 4).map {
+    abs(Int(active[$0]) - Int(rest[$0]))
+  }.max()!
+  precondition((8...14).contains(displacement), "Cursor ripple displacement: \(displacement)")
+  let renamed = mask.deletingLastPathComponent().appendingPathComponent("alternate.tex")
+  try FileManager.default.copyItem(at: mask, to: renamed)
+  let same = try render(cursorStack("masks/alternate"), 0, 0.15, touchX: 0.2)
+  precondition(active == same)
+  let sweep = try render(force, 0, 0.1, history: [SIMD4(0.2, 0.5, 0.2, 0)], touchX: 0.8)
+  let pause = try render(force, 0, 0.1, history: [SIMD4(0.2, 0.5, 0.4, 0)], touchX: 0.8)
+  let middle = (37 * 64 + 31) * 4 + 1
+  precondition(sweep[middle] != rest[middle] && pause[middle] == rest[middle])
+  for y in 0..<64 {
+    let blockedRow = (y * 256 + 192)..<((y + 1) * 256)
+    precondition(sweep[blockedRow] == rest[blockedRow])
+  }
   let iris: JSON = [
     "file": "effects/iris/effect.json",
     "passes": [["textures": ["masks/test"], "constantshadervalues": ["scale": 0.7]]],

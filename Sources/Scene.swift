@@ -23,6 +23,12 @@ private struct Reader {
   mutating func tag() throws -> String {
     String(decoding: try take(9).prefix(8), as: UTF8.self)
   }
+  mutating func textureHeader() throws -> (format: Int, flags: Int) {
+    guard try tag() == "TEXV0005", try tag() == "TEXI0001" else {
+      throw Failure("Unknown TEX header.")
+    }
+    return try (int(), int())
+  }
 }
 
 private final class BlockDecoder {
@@ -88,6 +94,12 @@ struct Texture {
   var times: [NSNumber] = []
   var duration = 0.0
 
+  static func clampsUVs(_ path: String, in assets: Assets) throws -> Bool {
+    var reader = Reader(data: try assets.header(path, length: 26))
+    // Upstream TextureFlags_ClampUVs and TextureFlags_ClampUVsBorder.
+    return try reader.textureHeader().flags & (2 | 8) != 0
+  }
+
   static func image(_ data: Data, format: Int, width: Int, height: Int) throws -> CGImage {
     if let src = CGImageSourceCreateWithData(data as CFData, nil),
       let image = CGImageSourceCreateImageAtIndex(src, 0, nil)
@@ -125,11 +137,7 @@ struct Texture {
 
   init(_ data: Data) throws {
     var r = Reader(data: data)
-    guard try r.tag() == "TEXV0005", try r.tag() == "TEXI0001" else {
-      throw Failure("Unknown TEX header.")
-    }
-    let format = try r.int()
-    let flags = try r.int()
+    let (format, flags) = try r.textureHeader()
     _ = try r.take(8)
     let width = try r.int()
     let height = try r.int()

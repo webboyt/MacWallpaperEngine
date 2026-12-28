@@ -27,7 +27,7 @@ struct SceneEffect {
   let reactive: Bool
   let parameters: [SIMD4<Float>]
 
-  init?(_ effect: JSON) {
+  init?(_ effect: JSON, assets: Assets? = nil) {
     guard value(effect["visible"]) as? Bool != false,
       let file = effect["file"] as? String
     else { return nil }
@@ -44,25 +44,43 @@ struct SceneEffect {
     var constants: JSON = [:]
     var masks = [String]()
     var waterNormal: String?
+    var forceMask: String?
     for pass in passes {
       for (key, raw) in pass["constantshadervalues"] as? JSON ?? [:] {
         let key = key.lowercased().replacingOccurrences(of: "ui_editor_properties_", with: "")
           .replacingOccurrences(of: "_", with: "")
         constants[key] = value(raw)
       }
-      for (slot, raw) in (pass["textures"] as? [Any] ?? []).enumerated() {
-        guard let texture = raw as? String ?? (raw as? JSON)?["name"] as? String,
-          !texture.isEmpty, !texture.hasPrefix("_rt_")
+      var textures = (pass["textures"] as? [Any] ?? []).map {
+        $0 as? String ?? ($0 as? JSON)?["name"] as? String
+      }
+      // Some water passes put the tiling normal first. Only reverse the
+      // default bindings when the two TEX addressing modes disambiguate them.
+      if kind == .water, let assets, textures.count > 2,
+        let first = textures[1], let second = textures[2],
+        (try? Texture.clampsUVs("materials/\(second).tex", in: assets)) == true,
+        (try? Texture.clampsUVs("materials/\(first).tex", in: assets)) == false
+      {
+        textures.swapAt(1, 2)
+      }
+      for (slot, raw) in textures.enumerated() {
+        guard let texture = raw, !texture.isEmpty, !texture.hasPrefix("_rt_")
         else { continue }
         if kind == .water && slot == 2 {
           waterNormal = "materials/\(texture).tex"
           continue
         }
         guard !texture.hasPrefix("effects/"), !texture.hasPrefix("util/") else { continue }
+        if kind == .cursorRipple && slot == 1 {
+          // The simulation's force mask marks obstacles in white. Ordinary
+          // image and water masks instead mark the affected area in white.
+          forceMask = texture
+          continue
+        }
         masks.append(texture)
       }
     }
-    let texture = masks.first { $0.contains("masks/") } ?? masks.first
+    let texture = forceMask ?? masks.first { $0.contains("masks/") } ?? masks.first
     mask = texture.map { "materials/\($0).tex" }
     normal = waterNormal
     if kind == .iris && mask == nil { return nil }
@@ -89,7 +107,7 @@ struct SceneEffect {
     let scale = pair("scale", SIMD2(repeating: scalar("ripplescale", 1)))
     let offset = pair("offset", .zero)
     // Five float4s per effect: type/intensity/timing/mask, rotation and scrolling,
-    // center and scale, offset and phase, then audio. Keep in sync with the Metal kernel.
+    // center and scale, offset and phase, then audio/ripple gain/normal/force mask.
     var params: [SIMD4<Float>] = [
       SIMD4(Float(kind.rawValue), strength, speed, mask == nil ? 0 : 1),
       SIMD4(direction, scalar("angle", 0), scalar("scrollspeed", 0), scalar("ratio", 1)),
@@ -109,7 +127,7 @@ struct SceneEffect {
       params[1].y = scalar("ripplespeed", 1)
       params[1].z = scalar("rippledecay", 1)
     }
-    params.append(SIMD4(reactive ? scalar("audioamount", 1) : 0, 0, 0, 0))
+    params.append(SIMD4(reactive ? scalar("audioamount", 1) : 0, 0, 0, forceMask == nil ? 0 : 1))
     parameters = params
   }
 }
@@ -228,26 +246,48 @@ private let effectSource = """
           warped += amp*0.045f*sin(uv.yx*18+t+cos(uv.xy*11-t));
           break;
       }
-      if (params[i*5+4].y != 0 && touches[0].z < 0.65f) {
+      if (params[i*5+4].y != 0 && touches[0].z < 1.0f) {
         bool explicitRipple = int(a.x) == \(SceneEffect.Kind.cursorRipple.rawValue);
+        bool forceMask = params[i*5+4].w > 0;
+        bool flowMask = int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0;
+        float coverage = forceMask ? 1-weight : weight;
+        if (flowMask) coverage = saturate(length(map*2-1)*8);
         float speed = explicitRipple ? clamp(b.y,0.0f,4.0f) : 1;
         float decay = explicitRipple ? clamp(b.z,0.1f,4.0f) : 1;
-        for (int j = 0; j <= int(touches[0].w); ++j) {
-          float4 touch = touches[j];
-          if (touch.z >= 0.65f) break;
-          float2 delta = (uv-touch.xy)*float2(frame.z,1);
-          float r = length(delta), wave = r-touch.z*0.16f*speed;
-          if (explicitRipple) wave /= max(0.1f,abs(c.z));
-          if (abs(wave) > 0.1f) continue;
+        float2 aspect = float2(frame.z,1);
+        float2 wake = 0;
+        float total = 0;
+        for (int j = 0; coverage > 0 && j <= int(touches[0].w); ++j) {
+          float3 touch = touches[j].xyz;
+          if (touch.z >= 1.0f) break;
+          // Sweep between recent samples so a fast stroke leaves a connected
+          // wake. Do not connect separate strokes across a pause.
+          if (explicitRipple && j < int(touches[0].w)) {
+            float3 older = touches[j+1].xyz;
+            float2 span = (older.xy-touch.xy)*aspect;
+            if (older.z-touch.z <= 0.15f) {
+              float u = dot((uv-touch.xy)*aspect,span)/max(dot(span,span),1e-6f);
+              touch = mix(touch,older,saturate(u));
+            }
+          }
+          float2 delta = (uv-touch.xy)*aspect;
+          float r = length(delta), wave = r-touch.z*0.22f*speed;
+          // Authored cursor effects displace a broad band of reflections.
+          // Water-only layers get a lighter, narrower fallback.
+          wave *= explicitRipple ? 1/max(0.1f,abs(c.z)) : 2.0f;
+          if (abs(wave) > 0.2f) continue;
           float2 origin = a.w > 0 ? masks[i].sample(linearSampler,touch.xy).rg : float2(1);
-          float activity = origin.r;
-          if (int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0)
-            activity = saturate(length(origin*2-1)*8)*saturate(length(map*2-1)*8);
-          float2 offset = delta/max(r,0.001f)/float2(frame.z,1);
-          offset *= params[i*5+4].y*activity*weight*sin(wave*180)*exp(-wave*wave*1400)*pow(1-touch.z/0.65f,decay)*0.0018f;
-          // Overlapping passes and samples should not multiply the displacement.
-          if (dot(offset,offset) > dot(ripple,ripple)) ripple = offset;
+          float activity = forceMask ? 1-origin.r : origin.r;
+          if (flowMask) activity = saturate(length(origin*2-1)*8);
+          float envelope = activity*exp(-wave*wave*250);
+          wake += delta/max(r,0.012f)*envelope*sin(wave*48)*pow(saturate(1-touch.z),decay);
+          total += envelope;
         }
+        // Blend nearby wave fronts, then keep overlapping passes from
+        // multiplying the displacement.
+        float gain = params[i*5+4].y * (explicitRipple ? 0.06f : 0.009f);
+        float2 offset = wake*gain*coverage/max(1.0f,total)/aspect;
+        if (dot(offset,offset) > dot(ripple,ripple)) ripple = offset;
       }
       uv = mix(uv, warped, weight);
     }
@@ -307,7 +347,9 @@ struct EffectStack: @unchecked Sendable {
   private let normals: [MTLTexture]
   private let parameters: [SIMD4<Float>]
   let interactive: Bool
-  let cursorWaves: Bool
+  let rippleInterval: Float?
+  // At most one second of wake at the shortest sample interval (90 ms).
+  static let historyLimit = 11
   let animated: Bool
   let reactive: Bool
   let bytes: Int
@@ -323,7 +365,8 @@ struct EffectStack: @unchecked Sendable {
       ($0["file"] as? String)?.lowercased().replacingOccurrences(of: "\\", with: "/")
         == "effects/cursorripple/effect.json"
     }
-    var effects = definitions.compactMap(SceneEffect.init)
+    var effects = Array(
+      definitions.lazy.compactMap { SceneEffect($0, assets: assets) }.prefix(SceneEffect.limit))
     if value(general?["bloom"]) as? Bool == true {
       let constants: JSON = [
         "strength": number(general?["bloomstrength"], 1),
@@ -353,7 +396,8 @@ struct EffectStack: @unchecked Sendable {
     var masks = [MTLTexture]()
     var normals = [MTLTexture]()
     var params = [SIMD4<Float>]()
-    var interactive = false
+    var tracksIris = false
+    var rippleInterval: Float?
     var animated = false
     var reactive = false
     for effect in effects.prefix(SceneEffect.limit) {
@@ -386,12 +430,12 @@ struct EffectStack: @unchecked Sendable {
       }
       if effect.kind == .cursorRipple {
         params[params.count - 1].y = min(2, max(0, effect.parameters[0].y))
-        interactive = true
+        if params[params.count - 1].y > 0 { rippleInterval = 0.09 }
       } else if !explicitRipple && [.water, .waves, .flow].contains(effect.kind) {
         params[params.count - 1].y = 1
-        interactive = true
+        rippleInterval = 0.15
       } else if effect.kind == .iris {
-        interactive = true
+        tracksIris = true
       }
     }
     guard !params.isEmpty || renderer != nil else { return nil }
@@ -400,8 +444,8 @@ struct EffectStack: @unchecked Sendable {
     self.masks = masks
     self.normals = normals
     parameters = params
-    self.interactive = interactive
-    cursorWaves = explicitRipple && interactive
+    self.rippleInterval = rippleInterval
+    interactive = tracksIris || rippleInterval != nil
     self.reactive = reactive
     self.animated = animated || interactive || renderer != nil
     bytes = used
@@ -428,7 +472,7 @@ struct EffectStack: @unchecked Sendable {
     }
     parameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
     var frame = SIMD4(time, Float(masks.count), Float(output.width) / Float(output.height), level)
-    var touches = [touch] + history.prefix(5)
+    var touches = [touch] + history.prefix(Self.historyLimit)
     touches[0].w = Float(touches.count - 1)
     encoder.setBytes(&frame, length: 16, index: 1)
     touches.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
@@ -487,29 +531,28 @@ final class EffectSurface {
     guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevel != level)
     else { return }
     let time = Float(CACurrentMediaTime() - start)
-    if stack.interactive {
-      if let mouse, let previous = lastMouse {
-        if time - ripple.z >= (stack.cursorWaves ? 0.09 : 0.3),
-          hypot(mouse.x - previous.x, mouse.y - previous.y) >= 8
-        {
-          let p = surface.convert(mouse, from: root)
-          if let uv = Desktop.normalized(p, in: surface.bounds) {
-            if stack.cursorWaves {
-              previousRipples.insert(ripple, at: 0)
-              if previousRipples.count > 5 { previousRipples.removeLast() }
-            }
-            ripple = SIMD4(Float(uv.x), Float(1 - uv.y), time, 0)
-          }
+    let uv = mouse.flatMap {
+      Desktop.normalized(surface.convert($0, from: root), in: surface.bounds)
+    }
+    if let interval = stack.rippleInterval {
+      if let mouse, let uv, let previous = lastMouse {
+        if time - ripple.z >= interval, hypot(mouse.x - previous.x, mouse.y - previous.y) >= 4 {
+          previousRipples.insert(ripple, at: 0)
+          if previousRipples.count > EffectStack.historyLimit { previousRipples.removeLast() }
+          ripple = SIMD4(Float(uv.x), Float(1 - uv.y), time, 0)
           lastMouse = mouse
         }
       } else {
-        lastMouse = mouse
+        lastMouse = uv == nil ? nil : mouse
+        if uv == nil {
+          previousRipples.removeAll()
+          ripple.z = -2
+        }
       }
     }
     let touch = SIMD4(ripple.x, ripple.y, time - ripple.z, 0)
-    let history = previousRipples.map { SIMD4($0.x, $0.y, time - $0.z, 0) }
-    let uv = mouse.flatMap {
-      Desktop.normalized(surface.convert($0, from: root), in: surface.bounds)
+    let history = previousRipples.prefix { time - $0.z < 1 }.map {
+      SIMD4($0.x, $0.y, time - $0.z, 0)
     }
     let cursor = SIMD2(Float(uv?.x ?? 0.5), Float(1 - (uv?.y ?? 0.5)))
     busy = true

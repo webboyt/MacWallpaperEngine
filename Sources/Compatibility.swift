@@ -151,7 +151,7 @@ struct Compatibility {
       var count = 0
       for effect in object["effects"] as? [JSON] ?? [] {
         if value(effect["visible"]) as? Bool == false { continue }
-        if let known = SceneEffect(effect), object["image"] is String {
+        if let known = SceneEffect(effect, assets: assets), object["image"] is String {
           count += 1
           if count > SceneEffect.limit {
             missing.insert("More than \(SceneEffect.limit) effects on one layer")
