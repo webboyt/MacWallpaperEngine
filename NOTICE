@@ -43,6 +43,7 @@ On 2026-12-28 the port switched the downpour fallback to continuously
 scrolling rain strips and added offscreen rain motion checks.
 On 2026-12-28 the port suppressed large placeholder glows for missing smoke,
 light and halo textures and approximated falling rain without refraction.
+On 2026-12-28 the port aligned the Neon & Rain overlay with the painted rain.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

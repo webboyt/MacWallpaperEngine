@@ -26,6 +26,7 @@ struct ParticleGroup {
   let requiresRefraction: Bool
   let downpour: Bool
   let rainApproximation: Bool
+  var rainAngle: CGFloat?
   let missingAtmosphere: Bool
 
   // Additive textures often store light intensity in RGB with an opaque black
@@ -282,6 +283,7 @@ struct ParticleGroup {
         var source = layer.emitterPosition
         var distance = min(16384, cell.velocity * CGFloat(cell.lifetime))
         if rainApproximation {
+          if let rainAngle { cell.emissionLongitude = rainAngle - .pi / 2 }
           // Distributed rain starts throughout the emitter, not just at its center.
           let radius = min(8192, abs(extent[1]) * verticalScale)
           source.y += radius

@@ -155,6 +155,14 @@ func testEffects(_ assets: Assets) throws {
         group.render(in: rain, size: scene.size, scale: 1, trails: &trails, remaining: &remaining)
       }
       precondition(rain.sublayers?.count == (folder.lastPathComponent == "2172298197" ? 2 : 1))
+      if folder.lastPathComponent == "2397296288" {
+        let field = rain.sublayers![0]
+        let top = field.convert(CGPoint(x: 0, y: 100), to: rain)
+        let bottom = field.convert(.zero as CGPoint, to: rain)
+        let drift = (bottom.x - top.x) / (top.y - bottom.y)
+        precondition(abs(drift - 0.125) < 0.01)
+        print("Neon & Rain: \(drift * 40) pixels right per 40 down")
+      }
       checkDownpour(rain)
     }
     let report = Compatibility.analyze(description, local)
