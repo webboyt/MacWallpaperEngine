@@ -15,6 +15,6 @@ cmp .build/AppIcon.icns "$app/Contents/Resources/$icon"
 cmp LICENSE "$app/Contents/Resources/LICENSE.txt"
 cmp NOTICE "$app/Contents/Resources/NOTICE.txt"
 cmp .build/MacWallpaperEngine-source.tar.gz "$app/Contents/Resources/MacWallpaperEngine-source.tar.gz"
-lipo -verify_arch arm64 "$app/Contents/MacOS/MacWallpaperEngine"
+lipo "$app/Contents/MacOS/MacWallpaperEngine" -verify_arch arm64
 codesign --verify --strict --verbose "$app"
 echo "Built $PWD/$app"
