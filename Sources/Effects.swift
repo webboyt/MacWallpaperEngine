@@ -7,6 +7,7 @@ struct SceneEffect {
   enum Kind: Int {
     case water = 1
     case waves, flow, swing, breathe, fire, shake, spin, scroll, transform, distort
+    case pulse, bloom, rays
   }
   static let limit = 8
   private static let builtins: [String: Kind] = [
@@ -15,10 +16,12 @@ struct SceneEffect {
     "breathe": .breathe, "breathing": .breathe, "fire": .fire, "flame": .fire,
     "shake": .shake, "spin": .spin, "scroll": .scroll, "texturescroll": .scroll,
     "transform": .transform, "distortion": .distort, "distort": .distort,
+    "pulse": .pulse, "bloom": .bloom, "godrays": .rays, "lightshafts": .rays,
   ]
   let name: String
   let kind: Kind
   let mask: String?
+  let reactive: Bool
   let parameters: [SIMD4<Float>]
 
   init?(_ effect: JSON) {
@@ -32,6 +35,9 @@ struct SceneEffect {
     self.kind = kind
     name = String(path[1])
     let passes = effect["passes"] as? [JSON] ?? []
+    reactive = passes.contains {
+      number(($0["combos"] as? JSON)?["AUDIOPROCESSING"], 0) != 0
+    }
     var constants: JSON = [:]
     var masks = [String]()
     for pass in passes {
@@ -70,14 +76,21 @@ struct SceneEffect {
     let center = pair("center", SIMD2(repeating: 0.5))
     let scale = pair("scale", SIMD2(repeating: scalar("ripplescale", 1)))
     let offset = pair("offset", .zero)
-    // Four float4s per effect: type/intensity/timing/mask, rotation and scrolling,
-    // center and scale, then offset and phase. Keep in sync with the Metal kernel.
-    parameters = [
+    // Five float4s per effect: type/intensity/timing/mask, rotation and scrolling,
+    // center and scale, offset and phase, then audio. Keep in sync with the Metal kernel.
+    var params: [SIMD4<Float>] = [
       SIMD4(Float(kind.rawValue), strength, speed, mask == nil ? 0 : 1),
       SIMD4(direction, scalar("angle", 0), scalar("scrollspeed", 0), scalar("ratio", 1)),
       SIMD4(center.x, center.y, scale.x, scale.y),
       SIMD4(offset.x, offset.y, scalar("phasescale", 1), scalar("phase", 0)),
     ]
+    if kind == .pulse || kind == .bloom || kind == .rays {
+      let tint = vector(constants["tinthigh"] ?? constants["color"], [1, 1, 1])
+      params[0].y = scalar("strength", scalar("alpha", kind == .pulse ? 0.5 : 1))
+      params[1] = SIMD4(Float(tint[0]), Float(tint[1]), Float(tint[2]), scalar("threshold", 0.65))
+    }
+    params.append(SIMD4(reactive ? scalar("audioamount", 1) : 0, 0, 0, 0))
+    parameters = params
   }
 }
 
@@ -96,13 +109,33 @@ private let effectSource = """
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());
     float light = 1.0f;
+    float3 glow = float3(0);
     for (int i = int(frame.y) - 1; i >= 0; --i) {
-      float4 a = params[i*4], b = params[i*4+1], c = params[i*4+2], d = params[i*4+3];
+      float4 a = params[i*5], b = params[i*5+1], c = params[i*5+2], d = params[i*5+3];
+      float audio = saturate(frame.w * params[i*5+4].x);
       float2 map = a.w > 0 ? masks[i].sample(linearSampler, uv).rg : float2(1);
       float weight = map.r, amp = clamp(a.y, -3.0f, 3.0f), t = frame.x*a.z*6.283185f + d.w;
+      amp *= 1 + audio;
       float2 axis = float2(cos(b.x), sin(b.x)), q = uv - c.xy;
       float2 warped = uv;
       switch (int(a.x)) {
+        case \(SceneEffect.Kind.pulse.rawValue): {
+          float pulse = params[i*5+4].x != 0 ? audio : 0.5f + 0.5f*sin(t);
+          glow += weight*amp*pulse*b.rgb*0.5f;
+          break;
+        }
+        case \(SceneEffect.Kind.bloom.rawValue):
+        case \(SceneEffect.Kind.rays.rawValue): {
+          float3 sum = 0;
+          for (int j=0; j<12; ++j) {
+            float angle = float(j)*2.39996f;
+            float2 delta = int(a.x) == \(SceneEffect.Kind.rays.rawValue)
+              ? -q*float(j)*0.035f : float2(cos(angle)/frame.z,sin(angle))*sqrt(float(j))*0.003f;
+            sum += max(src.sample(linearSampler,uv+delta).rgb-b.w,0.0f);
+          }
+          glow += weight*amp*sum*b.rgb/12;
+          break;
+        }
         case \(SceneEffect.Kind.water.rawValue): {
           float2 v = (uv - axis * frame.x * b.z) * float2(1, b.w) * max(abs(c.z), 0.1f);
           warped += 0.025f*amp*float2(sin(v.y*42+t+sin(v.x*17-t)),cos(v.x*31-t+sin(v.y*37+t)));
@@ -158,7 +191,7 @@ private let effectSource = """
       uv = mix(uv, warped, weight);
     }
     float4 color = src.sample(linearSampler, uv);
-    dst.write(float4(clamp(color.rgb*light,0.0f,color.a),color.a),p);
+    dst.write(float4(clamp(color.rgb*light+glow*color.a,0.0f,color.a),color.a),p);
   }
   """
 
@@ -208,18 +241,46 @@ struct EffectStack: @unchecked Sendable {
   private let parameters: [SIMD4<Float>]
   let interactive: Bool
   let animated: Bool
+  let reactive: Bool
   let bytes: Int
+  private let puppet: PuppetRenderer?
 
-  init?(_ object: JSON, image: CGImage, assets: Assets, budget: Int = 256 << 20) {
-    let effects = (object["effects"] as? [JSON] ?? []).compactMap(SceneEffect.init)
+  init?(
+    _ object: JSON, image: CGImage, assets: Assets, budget: Int = 256 << 20, general: JSON? = nil,
+    puppet path: String? = nil
+  ) {
+    var effects = (object["effects"] as? [JSON] ?? []).compactMap(SceneEffect.init)
+    if value(general?["bloom"]) as? Bool == true {
+      let constants: JSON = [
+        "strength": number(general?["bloomstrength"], 1),
+        "threshold": number(general?["bloomthreshold"], 0.65),
+      ]
+      if let bloom = SceneEffect([
+        "file": "effects/bloom/effect.json",
+        "passes": [["constantshadervalues": constants]],
+      ]) {
+        effects.append(bloom)
+      }
+    }
     var used = image.width * image.height * 4
-    guard !effects.isEmpty, used <= budget, let gpu = EffectGPU.shared,
+    guard !effects.isEmpty || path != nil, used <= budget, let gpu = EffectGPU.shared,
       let source = gpu.upload(image)
     else { return nil }
+    let dims = vector(object["size"], [CGFloat(image.width), CGFloat(image.height)])
+    let renderer = path.flatMap { Puppet.load($0, object: object, assets: assets) }.flatMap {
+      PuppetRenderer(
+        $0, gpu: gpu,
+        size: SIMD2(
+          Float(dims[0] > 0 ? dims[0] : CGFloat(image.width)),
+          Float(dims[1] > 0 ? dims[1] : CGFloat(image.height))))
+    }
+    puppet = renderer
+    if renderer != nil { effects.removeAll() }
     var masks = [MTLTexture]()
     var params = [SIMD4<Float>]()
     var interactive = false
     var animated = false
+    var reactive = false
     for effect in effects.prefix(SceneEffect.limit) {
       if let path = effect.mask {
         guard let mask = try? Texture(assets.read(path, limit: 64 << 20)).images.first,
@@ -232,22 +293,33 @@ struct EffectStack: @unchecked Sendable {
         masks.append(source)
       }
       params += effect.parameters
-      if effect.parameters[0].z != 0 { animated = true }
+      reactive = reactive || effect.reactive
+      if effect.parameters[0].z != 0 && ![.bloom, .rays].contains(effect.kind)
+        && !(effect.kind == .pulse && effect.reactive)
+      {
+        animated = true
+      }
       if [.water, .waves, .flow].contains(effect.kind) { interactive = true }
     }
-    guard !params.isEmpty else { return nil }
+    guard !params.isEmpty || renderer != nil else { return nil }
     self.gpu = gpu
     self.source = source
     self.masks = masks
     parameters = params
     self.interactive = interactive
-    self.animated = animated || interactive
+    self.reactive = reactive
+    self.animated = animated || interactive || renderer != nil
     bytes = used
   }
 
-  func encode(to output: MTLTexture, time: Float, touch: SIMD4<Float>) -> MTLCommandBuffer? {
-    guard let command = gpu.queue.makeCommandBuffer(),
-      let encoder = command.makeComputeCommandEncoder()
+  func encode(to output: MTLTexture, time: Float, touch: SIMD4<Float>, level: Float = 0)
+    -> MTLCommandBuffer?
+  {
+    guard let command = gpu.queue.makeCommandBuffer() else { return nil }
+    if let puppet {
+      return puppet.encode(command, source: source, target: output, time: time) ? command : nil
+    }
+    guard let encoder = command.makeComputeCommandEncoder()
     else { return nil }
     encoder.setComputePipelineState(gpu.pipeline)
     encoder.setTexture(source, index: 0)
@@ -256,7 +328,7 @@ struct EffectStack: @unchecked Sendable {
       encoder.setTexture(i < masks.count ? masks[i] : source, index: i + 2)
     }
     parameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-    var frame = SIMD4(time, Float(masks.count), Float(output.width) / Float(output.height), 0)
+    var frame = SIMD4(time, Float(masks.count), Float(output.width) / Float(output.height), level)
     var touch = touch
     encoder.setBytes(&frame, length: 16, index: 1)
     encoder.setBytes(&touch, length: 16, index: 2)
@@ -287,6 +359,7 @@ final class EffectSurface {
   private var busy = false
   private var stopped = false
   private var rendered = false
+  private var lastLevel: Float = 0
   private static let worker = DispatchQueue(
     label: "local.macwallpaperengine.effects", qos: .userInitiated)
 
@@ -307,8 +380,9 @@ final class EffectSurface {
     parent.addSublayer(surface)
   }
 
-  func draw(mouse: CGPoint?, root: CALayer) {
-    guard !busy, !stopped, !rendered || stack.animated else { return }
+  func draw(mouse: CGPoint?, root: CALayer, level: Float = 0) {
+    guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevel != level)
+    else { return }
     let time = Float(CACurrentMediaTime() - start)
     if stack.interactive, let mouse, mouse != lastMouse, time - ripple.z >= 0.12 {
       let p = surface.convert(mouse, from: root)
@@ -322,7 +396,7 @@ final class EffectSurface {
     let source = DrawableSource(surface)
     Self.worker.async { [weak self, source, stack] in
       guard let drawable = source.next(),
-        let command = stack.encode(to: drawable.texture, time: time, touch: touch)
+        let command = stack.encode(to: drawable.texture, time: time, touch: touch, level: level)
       else {
         DispatchQueue.main.async { [weak self] in self?.busy = false }
         return
@@ -338,6 +412,7 @@ final class EffectSurface {
             return
           }
           self.rendered = true
+          self.lastLevel = level
           if self.surface.superlayer?.contents != nil {
             CATransaction.begin()
             CATransaction.setDisableActions(true)

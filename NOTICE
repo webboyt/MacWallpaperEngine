@@ -27,6 +27,10 @@ On 2026-12-28 the port added library compatibility checks and filtering,
 display-aware parallax, optional web mouse input and an interactive Aurora demo.
 On 2026-12-28 the port added native Metal approximations for selected scene
 effects, interactive water ripples, mask decoding and offscreen rendering tests.
+On 2026-12-28 the port added approximate particles, pointer trails, lighting,
+bloom, optional system audio level response and single-mesh puppet animation.
+The MDL reader uses format information from the model documentation at
+https://github.com/deepratna-awale/open-wallpaper-engine-mac/blob/main/docs/models-plan.md
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

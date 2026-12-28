@@ -12,14 +12,14 @@ func testEffects(_ assets: Assets) throws {
     pixels.append(255)
   }
   let source = try Texture.image(pixels, format: 0, width: 64, height: 64)
-  func render(_ stack: EffectStack, _ t: Float, _ age: Float = 2) throws -> Data {
+  func render(_ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
       width: 64, height: 64, mipmapped: false)
     desc.storageMode = .shared
-    desc.usage = .shaderWrite
+    desc.usage = [.shaderWrite, .renderTarget]
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
-    let command = stack.encode(to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0))!
+    let command = stack.encode(to: target, time: t, touch: SIMD4(0.5, 0.5, age, 0), level: level)!
     command.commit()
     command.waitUntilCompleted()
     if let error = command.error { throw error }
@@ -30,6 +30,38 @@ func testEffects(_ assets: Assets) throws {
     }
     return bytes
   }
+  try testParticles(assets)
+  let raw = puppetFixture()
+  let layerSettings: JSON = ["animation": 7, "rate": 1]
+  let puppet = try Puppet(raw, layer: layerSettings)
+  precondition(abs(puppet.palette(0.5)[1].columns.3.x - 8) < 0.001)
+  precondition(abs(puppet.palette(1.5)[1].columns.3.x - 8) < 0.001)
+  for n in [0, 10, 36, 90, 216, raw.count - 8] {
+    precondition((try? Puppet(Data(raw.prefix(n)), layer: layerSettings)) == nil)
+  }
+  try raw.write(to: assets.root.appendingPathComponent("rig.mdl"))
+  let rig = EffectStack(
+    ["animationlayers": [layerSettings]], image: source, assets: assets, puppet: "rig.mdl")!
+  let poseA = try render(rig, 0)
+  let poseB = try render(rig, 1)
+  precondition(poseA != poseB && poseA.contains(255))
+  let amplitude = [Float(0.1), -0.1].withUnsafeBufferPointer { SceneAudio.amplitude($0) }
+  precondition(abs(amplitude - 0.5) < 0.001)
+  let pulse: JSON = [
+    "file": "effects/pulse/effect.json", "passes": [["combos": ["AUDIOPROCESSING": 1]]],
+  ]
+  let reactive = EffectStack(["effects": [pulse]], image: source, assets: assets)!
+  let silent = try render(reactive, 0)
+  let loud = try render(reactive, 0, level: amplitude)
+  precondition(reactive.reactive && silent != loud)
+  for name in ["bloom", "godrays"] {
+    let effect: JSON = ["file": "effects/\(name)/effect.json"]
+    let stack = EffectStack(["effects": [effect]], image: source, assets: assets)!
+    let lit = try render(stack, 0)
+    precondition(lit != silent)
+  }
+  print(
+    "Skeletal skinning, malformed models, synthetic audio pulses, bloom and light shafts passed")
   for name in [
     "waterripple", "waterwaves", "waterflow", "swing", "breathing", "fire",
     "shake", "spin", "scroll", "transform", "distortion",
@@ -99,6 +131,11 @@ func testEffects(_ assets: Assets) throws {
     let folder = URL(fileURLWithPath: path)
     let local = try Assets(folder)
     let scene = try Scene(json(local.read("scene.json")), local)
+    let groups = scene.particles.values.flatMap { $0 }
+    let trails = groups.filter { $0.emitters.contains(where: $0.tracks) }
+    print(
+      "\(folder.lastPathComponent): \(groups.count) particle groups, \(trails.count) pointer-linked"
+    )
     var animated = 0
     let stacks = scene.items.compactMap(\.effects)
     for stack in stacks {

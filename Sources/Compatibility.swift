@@ -65,8 +65,12 @@ struct Compatibility {
     var missing = Set<String>()
     var incomplete = false
     var layers = 0
-    if (manifest["general"] as? JSON)?["supportsaudioprocessing"] as? Bool == true {
-      missing.insert("Audio response")
+    var approximate = false
+    var audio = false
+    var hasOverlay = false
+    if value(general?["bloom"]) as? Bool == true {
+      supported.insert("Bloom (per image)")
+      approximate = true
     }
     func inspectScripts(_ node: Any, depth: Int = 0) {
       guard depth < 16 else {
@@ -84,13 +88,26 @@ struct Compatibility {
     for object in scene["objects"] as? [JSON] ?? [] {
       if Task.isCancelled { return Compatibility(status: .unknown) }
       if value(object["visible"]) as? Bool == false { continue }
-      if let animations = object["animationlayers"] as? [Any], !animations.isEmpty {
-        missing.insert("Animation layers")
+      if !(object["image"] is String),
+        let group = ParticleGroup(object, assets: assets, preview: true)
+      {
+        hasOverlay = true
+        supported.insert(
+          group.emitters.contains(where: group.tracks)
+            ? "Cursor trail (approximate)" : "Particles (approximate)")
+        approximate = true
+        continue
+      }
+      if !(object["image"] is String), let light = object["light"], !(light is NSNull) {
+        hasOverlay = true
+        supported.insert("Radial light (approximate)")
+        approximate = true
+        continue
       }
       var count = 0
       for effect in object["effects"] as? [JSON] ?? [] {
         if value(effect["visible"]) as? Bool == false { continue }
-        if let known = SceneEffect(effect), object["image"] != nil {
+        if let known = SceneEffect(effect), object["image"] is String {
           count += 1
           if count > SceneEffect.limit {
             missing.insert("More than \(SceneEffect.limit) effects on one layer")
@@ -98,6 +115,8 @@ struct Compatibility {
             missing.insert("Missing mask: \(known.name)")
           } else {
             supported.insert("Metal approximation: \(known.name)")
+            approximate = true
+            if known.reactive { audio = true }
           }
           continue
         }
@@ -109,12 +128,24 @@ struct Compatibility {
           "particle": "Particles", "sound": "Scene audio", "text": "Text",
           "light": "Lighting", "model": "3D models", "video": "Embedded video",
         ]
-        missing.insert(types.first { object[$0.key] != nil }?.value ?? "Unrecognized scene object")
+        missing.insert(
+          types.first { object[$0.key] != nil && !(object[$0.key] is NSNull) }?.value
+            ?? "Unrecognized scene object")
         continue
       }
       do {
         let base = try Scene.baseTexture(model, assets, limit: 2 << 20)
-        if base.puppet { missing.insert("Puppet animation") }
+        if let puppet = base.puppet {
+          if Puppet.load(puppet, object: object, assets: assets) != nil {
+            supported.insert("2D skeletal animation (one clip)")
+            approximate = true
+            if count > 0 { missing.insert("Effects on puppet layers") }
+          } else {
+            missing.insert("Puppet animation")
+          }
+        } else if let animations = object["animationlayers"] as? [Any], !animations.isEmpty {
+          missing.insert("Animation layers")
+        }
         if base.extraPasses { missing.insert("Additional material passes or textures") }
         if let shader = base.shader, shader != "genericimage" {
           missing.insert("Shader: \(shader.prefix(80))")
@@ -134,17 +165,21 @@ struct Compatibility {
     }
     if layers > 0 {
       supported.insert("Image layers: \(layers)")
-    } else {
+    } else if !hasOverlay {
       missing.insert("No usable image layers found")
     }
-    let approximate = supported.contains { $0.hasPrefix("Metal approximation:") }
+    if audio {
+      supported.insert("System audio level (opt-in)")
+    } else if (manifest["general"] as? JSON)?["supportsaudioprocessing"] as? Bool == true {
+      missing.insert("Audio response")
+    }
     let status: Status =
-      layers == 0
+      layers == 0 && !hasOverlay
       ? (incomplete ? .unknown : .unsupported)
       : !missing.isEmpty || approximate ? .partial : incomplete ? .unknown : .compatible
     let note =
       approximate
-      ? "Approximate effects on static image layers only. Sprite effects, scripts and original shader passes are unavailable."
+      ? "Approximate rendering. Custom shaders, scripts and advanced physics are unavailable."
       : status == .partial
         ? "Missing effects or layers may leave this scene looking static."
         : "Based on scene metadata. Texture decoding and final animation are unverified."

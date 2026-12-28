@@ -201,7 +201,7 @@ struct Texture {
 }
 
 func value(_ raw: Any?) -> Any? { (raw as? JSON)?["value"] ?? raw }
-private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
+func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
   guard let s = value(raw) as? String else { return fallback }
   let numbers = s.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }.map {
     CGFloat($0)
@@ -212,7 +212,7 @@ private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
 
 struct Scene {
   static func baseTexture(_ model: String, _ assets: Assets, limit: Int = 512 << 20)
-    throws -> (name: String, extraPasses: Bool, shader: String?, puppet: Bool)
+    throws -> (name: String, extraPasses: Bool, shader: String?, puppet: String?)
   {
     let definition = try json(assets.read(model, limit: limit))
     guard let material = definition["material"] as? String,
@@ -222,7 +222,7 @@ struct Scene {
     else { throw Failure("No base texture for \(model).") }
     return (
       name, passes.count > 1 || textures.count > 1, passes.first?["shader"] as? String,
-      definition["puppet"] is String
+      definition["puppet"] as? String
     )
   }
 
@@ -240,6 +240,8 @@ struct Scene {
     let effects: EffectStack?
   }
   var items: [Item] = []
+  var particles: [Int: [ParticleGroup]] = [:]
+  var lights: [JSON] = []
   let size: CGSize
   let general: JSON?
   var skipped = 0
@@ -250,21 +252,36 @@ struct Scene {
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
     var effectBudget = 256 << 20
+    var groupCount = 0
     for object in scene["objects"] as? [JSON] ?? [] {
       if value(object["visible"]) as? Bool == false { continue }
       guard let model = object["image"] as? String else {
+        if object["particle"] is String, groupCount < 64,
+          let group = ParticleGroup(object, assets: assets)
+        {
+          groupCount += 1
+          particles[items.count, default: []].append(group)
+          continue
+        }
+        if let light = object["light"], !(light is NSNull), lights.count < 16 {
+          lights.append(object)
+          continue
+        }
         skipped += 1
         continue
       }
       do {
-        let name = try Self.baseTexture(model, assets).name
+        let base = try Self.baseTexture(model, assets)
+        let name = base.name
         if cache[name] == nil {
           cache[name] = try Texture(assets.read("materials/\(name).tex"))
         }
         let texture = cache[name]!
         let effects =
           texture.duration == 0
-          ? EffectStack(object, image: texture.images[0], assets: assets, budget: effectBudget)
+          ? EffectStack(
+            object, image: texture.images[0], assets: assets, budget: effectBudget,
+            general: general, puppet: base.puppet)
           : nil
         effectBudget -= effects?.bytes ?? 0
         items.append(Item(texture: texture, object: object, effects: effects))
@@ -273,19 +290,28 @@ struct Scene {
         reason = error.localizedDescription
       }
     }
-    guard let base = items.first?.texture.images.first else {
+    let base = items.first?.texture.images.first
+    guard base != nil || !particles.isEmpty || !lights.isEmpty else {
       throw Failure("Cannot render scene. \(reason)")
     }
     let w = projection?["width"] as? Int ?? 0
     let h = projection?["height"] as? Int ?? 0
-    size = CGSize(width: w > 0 ? w : base.width, height: h > 0 ? h : base.height)
+    size = CGSize(width: w > 0 ? w : base?.width ?? 1920, height: h > 0 ? h : base?.height ?? 1080)
   }
 
   @MainActor
-  func render(in root: CALayer, surfaces: inout [EffectSurface]) -> [(CALayer, CGPoint, CGPoint)] {
+  func render(in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer])
+    -> [(CALayer, CGPoint, CGPoint)]
+  {
     let scale = max(root.bounds.width / size.width, root.bounds.height / size.height)
     var moving: [(CALayer, CGPoint, CGPoint)] = []
-    for item in items {
+    var remaining = 2048
+    for index in 0...items.count {
+      for particle in particles[index] ?? [] {
+        particle.render(in: root, size: size, scale: scale, trails: &trails, remaining: &remaining)
+      }
+      guard index < items.count else { break }
+      let item = items[index]
       let layer = CALayer()
       let obj = item.object
       let texture = item.texture
@@ -322,6 +348,7 @@ struct Scene {
         moving.append((layer, layer.position, depth))
       }
     }
+    for light in lights { renderLight(light, in: root, size: size, scale: scale) }
     return moving
   }
 }

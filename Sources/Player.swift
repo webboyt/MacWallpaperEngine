@@ -17,6 +17,8 @@ final class Desktop {
   var web: WKWebView?
   var moving: [(CALayer, CGPoint, CGPoint)] = []
   private var surfaces = [EffectSurface]()
+  var trails = [CAEmitterLayer]()
+  weak var audio: SceneAudio?
   private var lastPointer: CGPoint?
   private var sendingMove = false
   private let frame: CGRect
@@ -68,8 +70,8 @@ final class Desktop {
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
-      moving = scene.render(in: root, surfaces: &surfaces)
-      if !moving.isEmpty || !surfaces.isEmpty { trackPointer() }
+      moving = scene.render(in: root, surfaces: &surfaces, trails: &trails)
+      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty { trackPointer() }
     }
     if show { window.orderFrontRegardless() }
   }
@@ -89,7 +91,8 @@ final class Desktop {
     let point = Self.normalized(mouse, in: frame)
     if !surfaces.isEmpty, let root = window.contentView?.layer {
       let local = point.map { CGPoint(x: $0.x * frame.width, y: $0.y * frame.height) }
-      for surface in surfaces { surface.draw(mouse: local, root: root) }
+      let level = audio?.level ?? 0
+      for surface in surfaces { surface.draw(mouse: local, root: root, level: level) }
     }
     guard point != lastPointer else { return }
     if let web {
@@ -119,6 +122,15 @@ final class Desktop {
         layer.position = CGPoint(x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
       }
       CATransaction.commit()
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      for trail in trails {
+        if let point {
+          trail.emitterPosition = CGPoint(x: point.x * frame.width, y: point.y * frame.height)
+        }
+        trail.birthRate = point == nil ? 0 : 1
+      }
+      CATransaction.commit()
     }
     lastPointer = point
   }
@@ -140,6 +152,8 @@ final class Desktop {
     timer?.invalidate()
     for surface in surfaces { surface.stop() }
     surfaces.removeAll()
+    for trail in trails { trail.removeFromSuperlayer() }
+    trails.removeAll()
     player?.pause()
     looper?.disableLooping()
     web?.stopLoading()
@@ -158,6 +172,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     title: "Enable Web Clicks for 30 Seconds",
     action: #selector(toggleClicks), keyEquivalent: "")
   private var motion = false
+  private var audio: SceneAudio?
+  private let audioItem = NSMenuItem(
+    title: "React to System Audio…", action: #selector(toggleAudio), keyEquivalent: "")
   private var clickTimeout: Task<Void, Never>?
   private let visibilityItem = NSMenuItem(
     title: "Hide Menu Bar Icon", action: #selector(toggleMenuBarIcon), keyEquivalent: "")
@@ -206,7 +223,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
-    for item in [motionItem, clickItem] {
+    for item in [motionItem, clickItem, audioItem] {
       item.target = self
       item.isHidden = true
       menu.addItem(item)
@@ -303,6 +320,41 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     defaults.set(!status.isVisible, forKey: "hideMenuBarIcon")
   }
 
+  private func stopAudio() {
+    audio?.stop()
+    audio = nil
+    audioItem.state = .off
+    for desktop in desktops { desktop.audio = nil }
+  }
+
+  @objc private func toggleAudio() {
+    if audio != nil {
+      stopAudio()
+      return
+    }
+    let alert = NSAlert()
+    alert.messageText = "React to system audio?"
+    alert.informativeText =
+      "macOS may request Screen & System Audio Recording access. Only audio levels are used, locally, until you switch or stop the wallpaper. No microphone or screen frames are read."
+    alert.addButton(withTitle: "Enable")
+    alert.addButton(withTitle: "Cancel")
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let source = SceneAudio()
+    audio = source
+    audioItem.state = .on
+    for desktop in desktops { desktop.audio = source }
+    source.failed = { [weak self, weak source] error in
+      guard let self, let source, self.audio === source else { return }
+      self.stopAudio()
+      NSAlert(error: error).runModal()
+    }
+    Task {
+      do { try await source.start() } catch { source.failed?(error) }
+    }
+  }
+
+  func applicationWillTerminate(_ notification: Notification) { stopAudio() }
+
   @objc private func toggleMotion() {
     motion.toggle()
     updateWebInput()
@@ -386,6 +438,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func playDemo() { if let demo { open(demo) } }
   @objc func quit() { NSApp.terminate(nil) }
   @objc func stop() {
+    stopAudio()
     motion = false
     loading?.cancel()
     project = nil
@@ -412,6 +465,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard !Task.isCancelled else { return }
         motion = false
+        stopAudio()
         project = next
         library.active = Wallpaper.key(url)
         label.title = next.title
@@ -452,6 +506,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     desktops.removeAll()
     if let project {
       desktops = NSScreen.screens.map { Desktop($0, project.content, show: showDesktops) }
+    }
+    for desktop in desktops { desktop.audio = audio }
+    audioItem.isHidden = true
+    if case .scene(let scene) = project?.content {
+      audioItem.isHidden = !scene.items.contains { $0.effects?.reactive == true }
     }
     updateWebInput()
   }

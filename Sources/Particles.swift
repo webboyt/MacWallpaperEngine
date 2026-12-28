@@ -1,0 +1,171 @@
+import AppKit
+import QuartzCore
+
+func number(_ raw: Any?, _ fallback: CGFloat, _ range: ClosedRange<CGFloat> = -10000...10000)
+  -> CGFloat
+{
+  guard let n = value(raw) as? NSNumber, n.doubleValue.isFinite else { return fallback }
+  return min(range.upperBound, max(range.lowerBound, CGFloat(n.doubleValue)))
+}
+
+private func sceneColor(_ raw: Any?, alpha: CGFloat) -> CGColor {
+  let rgb = vector(raw, [1, 1, 1])
+  let divisor: CGFloat = rgb.prefix(3).contains { $0 > 1 } ? 255 : 1
+  return CGColor(
+    red: min(1, max(0, rgb[0] / divisor)), green: min(1, max(0, rgb[1] / divisor)),
+    blue: min(1, max(0, rgb[2] / divisor)), alpha: alpha)
+}
+
+struct ParticleGroup {
+  let object: JSON
+  let settings: JSON
+  let emitters: [JSON]
+  let pointerIDs: Set<Int>
+  let sprite: CGImage?
+
+  init?(_ object: JSON, assets: Assets, preview: Bool = false) {
+    guard let file = object["particle"] as? String,
+      let data = try? json(assets.read(file, limit: 2 << 20)),
+      let definitions = data["emitter"] as? [JSON]
+    else { return nil }
+    emitters = Array(
+      definitions.filter { ["sphererandom", "boxrandom"].contains($0["name"] as? String ?? "") }
+        .prefix(8))
+    guard !emitters.isEmpty else { return nil }
+    pointerIDs = Set(
+      (data["controlpoint"] as? [JSON] ?? []).compactMap { point -> Int? in
+        guard (point["flags"] as? Int ?? 0) & 1 != 0 || point["locktopointer"] as? Bool == true
+        else { return nil }
+        return point["id"] as? Int ?? 0
+      })
+    settings = data
+    self.object = object
+    if !preview, let material = data["material"] as? String,
+      let passes = try? json(assets.read(material, limit: 1 << 20))["passes"] as? [JSON],
+      let texture = (passes.first?["textures"] as? [Any])?.first as? String,
+      let image = try? Texture(assets.read("materials/\(texture).tex", limit: 8 << 20)).images
+        .first,
+      image.width <= 1024, image.height <= 1024
+    {
+      sprite = image
+    } else {
+      sprite = nil
+    }
+  }
+
+  func tracks(_ emitter: JSON) -> Bool {
+    pointerIDs.contains(emitter["controlpoint"] as? Int ?? 0)
+  }
+
+  private static let glow: CGImage? = {
+    let space = CGColorSpaceCreateDeviceRGB()
+    guard
+      let ctx = CGContext(
+        data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+      let gradient = CGGradient(
+        colorsSpace: space,
+        colors: [
+          CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0),
+        ] as CFArray, locations: nil)
+    else { return nil }
+    ctx.drawRadialGradient(
+      gradient, startCenter: CGPoint(x: 16, y: 16), startRadius: 1,
+      endCenter: CGPoint(x: 16, y: 16), endRadius: 16, options: [])
+    return ctx.makeImage()
+  }()
+
+  @MainActor
+  func render(
+    in root: CALayer, size: CGSize, scale: CGFloat, trails: inout [CAEmitterLayer],
+    remaining: inout Int
+  ) {
+    let override = object["instanceoverride"] as? JSON ?? [:]
+    let initial = settings["initializer"] as? [JSON] ?? []
+    func setting(_ name: String) -> JSON {
+      initial.first { $0["name"] as? String == name } ?? [:]
+    }
+    let origin = vector(object["origin"], [size.width / 2, size.height / 2])
+    let zoom = vector(object["scale"], [1, 1])
+    let factor = min(10, abs(zoom[0])) * scale
+    let movement = (settings["operator"] as? [JSON])?.first { $0["name"] as? String == "movement" }
+    let gravity = vector(movement?["gravity"], [0, 0])
+    let lifetime = number(setting("lifetimerandom")["max"], 1, 0.05...15)
+    let radius = number(setting("sizerandom")["max"], 12, 1...4096)
+    let alpha =
+      number(setting("alpharandom")["max"], 0.8, 0...1) * number(override["alpha"], 1, 0...1)
+    let color = sceneColor(override["color"] ?? setting("colorrandom")["max"], alpha: alpha)
+    let image = sprite ?? Self.glow
+    for spec in emitters where remaining > 0 {
+      let linked = tracks(spec)
+      let layer = CAEmitterLayer()
+      layer.frame = root.bounds
+      let offset = vector(spec["origin"], [0, 0])
+      let spread = vector(spec["directions"], [1, 1])
+      let distance = number(spec["distancemax"], 0, 0...8192)
+      let extent = vector(
+        spec["distancemax"], [distance * abs(spread[0]), distance * abs(spread[1])])
+      layer.emitterPosition = CGPoint(
+        x: root.bounds.midX + (origin[0] - size.width / 2 + offset[0] * zoom[0]) * scale,
+        y: root.bounds.midY + (origin[1] - size.height / 2 + offset[1] * zoom[1]) * scale)
+      layer.emitterShape =
+        linked ? .point : spec["name"] as? String == "boxrandom" ? .rectangle : .circle
+      layer.emitterSize = CGSize(
+        width: min(16384, abs(extent[0]) * 2 * factor),
+        height: min(16384, abs(extent[1]) * 2 * factor))
+      let cell = CAEmitterCell()
+      cell.contents = image
+      cell.color = color
+      cell.lifetime = Float(lifetime)
+      cell.alphaSpeed = -Float(alpha / lifetime)
+      let count = min(remaining, Int(number(settings["maxcount"], 128, 1...512)))
+      let rate = min(
+        CGFloat(count) / lifetime,
+        number(spec["rate"], 30, 0...512) * number(override["rate"], 1, 0...10))
+      cell.birthRate = Float(rate)
+      remaining -= max(1, Int(ceil(rate * lifetime)))
+      let maximum = vector(setting("velocityrandom")["max"], [0, 0])
+      let minimum = vector(setting("velocityrandom")["min"], maximum)
+      let vx = (maximum[0] + minimum[0]) / 2
+      let vy = (maximum[1] + minimum[1]) / 2
+      let speed = factor * number(override["speed"], 1, 0...10)
+      cell.velocity = min(10000, hypot(vx, vy) * speed)
+      cell.velocityRange = min(
+        5000, hypot(maximum[0] - minimum[0], maximum[1] - minimum[1]) * speed / 2)
+      cell.emissionLongitude = atan2(vy, vx) + vector(object["angles"], [0, 0, 0])[2]
+      cell.emissionRange = cell.velocity == 0 ? .pi * 2 : 0.1
+      cell.xAcceleration = gravity[0] * factor
+      cell.yAcceleration = gravity[1] * factor
+      let width = min(
+        sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
+      cell.scale = width / CGFloat(image?.width ?? 32)
+      cell.scaleRange = cell.scale * 0.25
+      layer.emitterCells = [cell]
+      if linked {
+        layer.birthRate = 0
+        trails.append(layer)
+      }
+      root.addSublayer(layer)
+    }
+  }
+}
+
+@MainActor
+func renderLight(_ object: JSON, in root: CALayer, size: CGSize, scale: CGFloat) {
+  let settings = object["light"] as? JSON ?? object
+  let origin = vector(object["origin"], [size.width / 2, size.height / 2])
+  let radius = min(4096, number(settings["radius"] ?? settings["range"], 400, 1...8192) * scale)
+  let light = CAGradientLayer()
+  light.type = .radial
+  light.startPoint = CGPoint(x: 0.5, y: 0.5)
+  light.endPoint = CGPoint(x: 1, y: 1)
+  light.bounds.size = CGSize(width: 2 * radius, height: 2 * radius)
+  light.position = CGPoint(
+    x: root.bounds.midX + (origin[0] - size.width / 2) * scale,
+    y: root.bounds.midY + (origin[1] - size.height / 2) * scale)
+  let color = sceneColor(
+    settings["color"] ?? object["color"], alpha: number(settings["intensity"], 1, 0...4) * 0.25)
+  light.colors = [color, color.copy(alpha: 0)!]
+  light.compositingFilter = "screenBlendMode"
+  root.addSublayer(light)
+}
