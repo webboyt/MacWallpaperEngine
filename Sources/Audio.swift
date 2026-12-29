@@ -1,18 +1,54 @@
+import Accelerate
 import AppKit
 import ScreenCaptureKit
 
-// Only a short-lived level passes from the audio callback to the renderer.
+// Only short-lived levels pass from the audio callback to the renderer.
 final class SceneAudio: NSObject, SCStreamOutput, SCStreamDelegate {
   private let lock = NSLock()
-  private var sample: Float = 0
+  struct Levels: Sendable, Equatable {
+    var overall: Float = 0
+    var bands = SIMD16<Float>.zero
+  }
+  private var sample = Levels()
   private var timestamp = 0.0
   private let queue = DispatchQueue(label: "local.macwallpaperengine.level")
   @MainActor private var stream: SCStream?
   @MainActor private var closed = false
   @MainActor var failed: ((Error) -> Void)?
 
-  var level: Float {
-    lock.withLock { CACurrentMediaTime() - timestamp < 0.3 ? sample : 0 }
+  var levels: Levels {
+    lock.withLock { CACurrentMediaTime() - timestamp < 0.3 ? sample : Levels() }
+  }
+
+  // ScreenCaptureKit supplies mono 48 kHz float PCM. Limit the window to the
+  // current callback and discard the transform immediately after reduction.
+  private let transform = try? vDSP.DiscreteFourierTransform(
+    previous: nil, count: 512, direction: .forward, transformType: .complexComplex,
+    ofType: Float.self)
+
+  func analyze(_ samples: UnsafeBufferPointer<Float>) -> Levels {
+    var result = Levels(overall: Self.amplitude(samples))
+    guard let transform, samples.count >= 32 else { return result }
+    let count = min(512, samples.count)
+    var signal = [Float](repeating: 0, count: 512)
+    for i in 0..<count where samples[i].isFinite {
+      let window = 0.5 - 0.5 * cos(2 * Float.pi * Float(i) / Float(count - 1))
+      signal[i] = samples[i] * window
+    }
+    let zeros = [Float](repeating: 0, count: 512)
+    var real = zeros
+    var imaginary = zeros
+    transform.transform(
+      inputReal: signal, inputImaginary: zeros, outputReal: &real, outputImaginary: &imaginary)
+    let edges = [1, 2, 3, 4, 5, 7, 10, 14, 20, 28, 39, 54, 74, 101, 138, 188, 256]
+    for i in 0..<16 {
+      var peak: Float = 0
+      for j in edges[i]..<edges[i + 1] {
+        peak = max(peak, hypot(real[j], imaginary[j]))
+      }
+      result.bands[i] = min(1, log10(1 + peak * 160 / Float(count)))
+    }
+    return result
   }
 
   static func amplitude(_ samples: UnsafeBufferPointer<Float>) -> Float {
@@ -72,14 +108,17 @@ final class SceneAudio: NSObject, SCStreamOutput, SCStreamDelegate {
         block, atOffset: 0, lengthAtOffsetOut: &length,
         totalLengthOut: nil, dataPointerOut: &ptr) == noErr, let ptr
     else { return }
-    let rms = withExtendedLifetime(block) {
-      Self.amplitude(
+    let next = withExtendedLifetime(block) {
+      analyze(
         UnsafeBufferPointer(
           start: UnsafeRawPointer(ptr).assumingMemoryBound(to: Float.self), count: length / 4))
     }
     lock.withLock {
-      sample = max(sample * 0.85, rms)
-      timestamp = CACurrentMediaTime()
+      let now = CACurrentMediaTime()
+      let decay: Float = now - timestamp < 0.3 ? 0.85 : 0
+      sample.overall = max(sample.overall * decay, next.overall)
+      for i in 0..<16 { sample.bands[i] = max(sample.bands[i] * decay, next.bands[i]) }
+      timestamp = now
     }
   }
 }

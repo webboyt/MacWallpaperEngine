@@ -232,5 +232,7 @@ final class PointerRope {
 @MainActor
 final class SceneOverlays {
   var ropes = [PointerRope]()
+  var ribbons = [RibbonSurface]()
+  var trailCount: Int { ropes.count + ribbons.count }
   var clocks = [ClockLayer]()
 }

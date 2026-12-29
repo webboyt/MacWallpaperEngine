@@ -24,6 +24,7 @@ struct ParticleGroup {
   let sprite: CGImage?
   let additive: Bool
   let rope: Bool
+  let ribbon: RibbonMaterial?
   let overbright: CGFloat
   let requiresRefraction: Bool
   let downpour: Bool
@@ -93,6 +94,7 @@ struct ParticleGroup {
     let initial = data["initializer"] as? [JSON] ?? []
     let renderers = data["renderer"] as? [JSON] ?? []
     rope = renderers.contains { $0["name"] as? String == "rope" }
+    ribbon = rope && !preview ? RibbonMaterial(sprite) : nil
     // Approximate only dense, broad sheets of fast falling sprites. Point
     // splashes, cursor effects and slow drifting particles retain their own paths.
     let velocity = initial.first { $0["name"] as? String == "velocityrandom" }
@@ -223,7 +225,7 @@ struct ParticleGroup {
   @MainActor
   func render(
     in root: CALayer, size: CGSize, scale: CGFloat, trails: inout [CAEmitterLayer],
-    remaining: inout Int, overlays: SceneOverlays? = nil
+    remaining: inout Int, overlays: SceneOverlays? = nil, general: JSON? = nil
   ) {
     let override = object["instanceoverride"] as? JSON ?? [:]
     let initial = settings["initializer"] as? [JSON] ?? []
@@ -293,11 +295,25 @@ struct ParticleGroup {
       let width = min(
         sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
       if linked, rope, let overlays {
-        guard rate > 0, width > 0, overlays.ropes.count < 8 else { continue }
+        guard rate > 0, width > 0, overlays.trailCount < 8 else {
+          continue
+        }
+        let duration = min(4, lifetime * number(override["lifetime"], 1, 0...10))
+        guard duration > 0 else { continue }
+        if let ribbon {
+          let style = RibbonStyle(
+            settings: settings, overrides: override, scale: factor,
+            gain: overbright, count: count, rate: rate, general: general)
+          overlays.ribbons.append(
+            RibbonSurface(
+              in: root, material: ribbon, style: style,
+              lifetime: duration, additive: additive))
+          continue
+        }
         overlays.ropes.append(
           PointerRope(
             in: root, width: width * 0.28,
-            lifetime: lifetime * number(override["lifetime"], 1, 0...10),
+            lifetime: duration,
             color: color, gain: overbright, additive: additive))
         continue
       }

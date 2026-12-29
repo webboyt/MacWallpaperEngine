@@ -15,7 +15,7 @@ func testEffects(_ assets: Assets) throws {
   func render(
     _ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0,
     cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = [],
-    touchX: Float = 0.5
+    touchX: Float = 0.5, field: RippleField? = nil, bands: SIMD16<Float>? = nil
   ) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
@@ -25,7 +25,7 @@ func testEffects(_ assets: Assets) throws {
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
     let command = stack.encode(
       to: target, time: t, touch: SIMD4(touchX, 0.5, age, 0), level: level, cursor: cursor,
-      history: history)!
+      history: history, field: field, bands: bands)!
     command.commit()
     command.waitUntilCompleted()
     if let error = command.error { throw error }
@@ -58,8 +58,31 @@ func testEffects(_ assets: Assets) throws {
   ]
   let reactive = EffectStack(["effects": [pulse]], image: source, assets: assets)!
   let silent = try render(reactive, 0)
-  let loud = try render(reactive, 0, level: amplitude)
-  precondition(reactive.reactive && silent != loud)
+  let threshold = try render(reactive, 0, level: amplitude)
+  let loud = try render(reactive, 0, level: 0.75)
+  precondition(reactive.reactive && silent == threshold && silent != loud)
+  let analyzer = SceneAudio()
+  let signal = (0..<512).map { sin(Float($0) * Float.pi / 8) }
+  let spectrum = signal.withUnsafeBufferPointer { analyzer.analyze($0).bands }
+  precondition(spectrum[9] > 0.9 && spectrum[1] < 0.01)
+  let tuned: JSON = [
+    "file": "effects/pulse/effect.json",
+    "passes": [
+      [
+        "combos": ["AUDIOPROCESSING": 3],
+        "constantshadervalues": ["frequencymin": 9, "frequencymax": 9, "audioexponent": 2.0],
+      ]
+    ],
+  ]
+  let selective = EffectStack(["effects": [tuned]], image: source, assets: assets)!
+  let inBand = try render(selective, 0, bands: spectrum)
+  let outOfBand = try render(reactive, 0, bands: spectrum)
+  precondition(inBand != silent && outOfBand == silent)
+  let audioReport = Compatibility.analyze(
+    ["objects": [["image": "models/test.json", "effects": [tuned]]]], assets)
+  precondition(
+    audioReport.status == .partial
+      && audioReport.supported.contains("Pulse frequency bands (opt-in)"))
   for name in ["bloom", "godrays"] {
     let effect: JSON = ["file": "effects/\(name)/effect.json"]
     let stack = EffectStack(["effects": [effect]], image: source, assets: assets)!
@@ -117,11 +140,32 @@ func testEffects(_ assets: Assets) throws {
   let clamped = Data("TEXV0005\0TEXI0001\0".utf8) + words([9, 2, 2, 1, 2, 1, 0])
   try (clamped + body).write(to: coverage)
   try (header + body).write(to: assets.root.appendingPathComponent("materials/tile.tex"))
+  let fade: JSON = [
+    "file": "effects/pulse/effect.json",
+    "passes": [
+      [
+        "combos": ["PULSECOLOR": 0, "PULSEALPHA": 1],
+        "textures": [NSNull(), "tile", "edge"],
+        "constantshadervalues": ["amount": 0.5, "power": 2, "speed": 0],
+      ]
+    ],
+  ]
+  let fadeStack = EffectStack(["effects": [fade]], image: source, assets: assets)!
+  let faded = try render(fadeStack, 0)
+  precondition(!fadeStack.animated && faded[3] == 255 && faded[255] == 16)
+  let sway: JSON = [
+    "file": "effects/foliagesway/effect.json",
+    "passes": [["textures": [NSNull(), "edge", "tile"]]],
+  ]
+  let swaying = EffectStack(["effects": [sway]], image: source, assets: assets)!
+  let swayA = try render(swaying, 0)
+  let swayB = try render(swaying, 0.3)
+  precondition(swayA != swayB && swayA.prefix(32) == swayB.prefix(32))
   for slots in [["tile", "edge"], ["edge", "tile"]] {
     let pass: JSON = ["textures": [NSNull(), slots[0], slots[1]]]
     let effect: JSON = ["file": "effects/waterripple/effect.json", "passes": [pass]]
     let binding = SceneEffect(effect, assets: assets)!
-    precondition(binding.mask == "materials/edge.tex" && binding.normal == "materials/tile.tex")
+    precondition(binding.mask == "materials/edge.tex" && binding.detail == "materials/tile.tex")
     let stack = EffectStack(["effects": [effect]], image: source, assets: assets)!
     let ambient = try render(stack, 0.38)
     let dry = try render(stack, 0.38, 0.1, touchX: 0.1)
@@ -158,6 +202,19 @@ func testEffects(_ assets: Assets) throws {
   }
   let force = cursorStack("masks/test")
   let rest = try render(force, 0)
+  _ = try RippleKernels(force.gpu.device)
+  let field = force.makeField()!
+  let still = try render(force, 0, cursor: SIMD2(0.05, 0.5), field: field)
+  let disturbed = try render(force, 0.03, cursor: SIMD2(0.4, 0.5), field: field)
+  let traveling = try render(force, 0.06, cursor: SIMD2(0.4, 0.5), field: field)
+  let separate = try render(force, 0.06, cursor: SIMD2(0.4, 0.5), field: force.makeField()!)
+  let reset = try render(force, 1, cursor: SIMD2(0.4, 0.5), field: field)
+  precondition(still == rest && disturbed != rest && traveling != disturbed)
+  precondition(separate == rest && reset == rest)
+  for y in 0..<64 {
+    let dry = (y * 256 + 160)..<((y + 1) * 256)
+    precondition(disturbed[dry] == rest[dry] && traveling[dry] == rest[dry])
+  }
   let active = try render(force, 0, 0.15, touchX: 0.2)
   let blocked = try render(force, 0, 0.15, touchX: 0.8)
   let muted = try render(cursorStack("masks/test", strength: 0), 0, 0.15, touchX: 0.2)
@@ -170,6 +227,11 @@ func testEffects(_ assets: Assets) throws {
   try FileManager.default.copyItem(at: mask, to: renamed)
   let same = try render(cursorStack("masks/alternate"), 0, 0.15, touchX: 0.2)
   precondition(active == same)
+  let other = cursorStack("masks/alternate")
+  let otherField = other.makeField()!
+  _ = try render(other, 0, cursor: SIMD2(0.05, 0.5), field: otherField)
+  let sameWave = try render(other, 0.03, cursor: SIMD2(0.4, 0.5), field: otherField)
+  precondition(sameWave == disturbed)
   let sweep = try render(force, 0, 0.1, history: [SIMD4(0.2, 0.5, 0.2, 0)], touchX: 0.8)
   let pause = try render(force, 0, 0.1, history: [SIMD4(0.2, 0.5, 0.4, 0)], touchX: 0.8)
   let middle = (37 * 64 + 31) * 4 + 1
@@ -186,10 +248,11 @@ func testEffects(_ assets: Assets) throws {
   let wide = try Texture.image(
     Data(repeating: 255, count: 10000 * 4 * 4), format: 0, width: 10000, height: 4)
   let scaled = EffectStack(["effects": [iris]], image: wide, assets: assets)
-  precondition(scaled?.interactive == true)
+  precondition(scaled?.animated == true && scaled?.interactive == false)
   let left = try render(eyes, 0, cursor: SIMD2(0, 0.5))
   let right = try render(eyes, 0, cursor: SIMD2(1, 0.5))
-  precondition(left.prefix(32) == right.prefix(32) && left != right)
+  let glance = try render(eyes, 1.2)
+  precondition(left == right && left.prefix(32) == glance.prefix(32) && left != glance)
   let masked: JSON = [
     "file": "effects/swing/effect.json", "passes": [["textures": ["masks/test"]]],
   ]
@@ -258,11 +321,15 @@ func testEffects(_ assets: Assets) throws {
       let overlays = desktop.overlays
       precondition(overlays.clocks.count == scene.clocks.values.flatMap { $0 }.count)
       print(
-        "\(folder.lastPathComponent): \(overlays.clocks.count) clocks, \(overlays.ropes.count) continuous trails"
+        "\(folder.lastPathComponent): \(overlays.clocks.count) clocks, \(overlays.ribbons.count) Metal trails, \(overlays.ropes.count) fallback trails"
       )
       for rope in overlays.ropes {
         rope.update(CGPoint(x: 50, y: 50), time: 0)
         rope.update(CGPoint(x: 300, y: 100), time: 0.1)
+      }
+      for ribbon in overlays.ribbons {
+        ribbon.update(CGPoint(x: 50, y: 50), time: 0)
+        ribbon.update(CGPoint(x: 300, y: 100), time: 0.1)
       }
     }
     let showers = groups.filter(\.downpour)

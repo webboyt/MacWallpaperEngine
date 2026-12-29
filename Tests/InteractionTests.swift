@@ -197,9 +197,11 @@ private func testOverlays(_ assets: Assets) throws {
   let desktop = Desktop(NSScreen.main!, .scene(scene), show: false)
   defer { desktop.close() }
   precondition(
-    desktop.overlays.clocks.count == 1 && desktop.overlays.ropes.count == 1
+    desktop.overlays.clocks.count == 1 && desktop.overlays.ribbons.count == 1
       && desktop.trails.isEmpty)
-  let line = desktop.overlays.ropes[0]
+  let line = PointerRope(
+    in: desktop.window.contentView!.layer!, width: 6, lifetime: 1,
+    color: CGColor(red: 1, green: 1, blue: 1, alpha: 1), gain: 1, additive: false)
   let clockLayer = desktop.overlays.clocks[0].layer
   let bounds = clockLayer.path!.boundingBoxOfPath
   precondition(
@@ -216,6 +218,7 @@ private func testOverlays(_ assets: Assets) throws {
   line.update(CGPoint(x: 400, y: 90), time: 1.7)
   precondition(strokes.allSatisfy { $0.path == nil })
   testSoftTrail()
+  try testRibbon()
   print("Clock formatting, soft pointer trail, rounded turns, fade and display exit passed")
 }
 

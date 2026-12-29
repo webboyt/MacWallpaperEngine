@@ -23,8 +23,9 @@ struct SceneEffect {
   let name: String
   let kind: Kind
   let mask: String?
-  let normal: String?
+  let detail: String?
   let reactive: Bool
+  let frequencies: ClosedRange<Int>?
   let parameters: [SIMD4<Float>]
 
   init?(_ effect: JSON, assets: Assets? = nil) {
@@ -43,7 +44,7 @@ struct SceneEffect {
     }
     var constants: JSON = [:]
     var masks = [String]()
-    var waterNormal: String?
+    var detailTexture: String?
     var forceMask: String?
     for pass in passes {
       for (key, raw) in pass["constantshadervalues"] as? JSON ?? [:] {
@@ -66,23 +67,31 @@ struct SceneEffect {
       for (slot, raw) in textures.enumerated() {
         guard let texture = raw, !texture.isEmpty, !texture.hasPrefix("_rt_")
         else { continue }
-        if kind == .water && slot == 2 {
-          waterNormal = "materials/\(texture).tex"
+        if ((kind == .water || kind == .foliage) && slot == 2) || (kind == .pulse && slot == 1) {
+          detailTexture = "materials/\(texture).tex"
           continue
         }
-        guard !texture.hasPrefix("effects/"), !texture.hasPrefix("util/") else { continue }
         if kind == .cursorRipple && slot == 1 {
           // The simulation's force mask marks obstacles in white. Ordinary
           // image and water masks instead mark the affected area in white.
           forceMask = texture
           continue
         }
+        if ![.water, .foliage, .iris, .pulse, .cursorRipple].contains(kind),
+          texture.hasPrefix("effects/") || texture.hasPrefix("util/")
+        {
+          continue
+        }
+        if slot == 0 && textures.dropFirst().contains(where: { $0 != nil }) { continue }
         masks.append(texture)
       }
     }
-    let texture = forceMask ?? masks.first { $0.contains("masks/") } ?? masks.first
+    let texture = forceMask ?? masks.first
     mask = texture.map { "materials/\($0).tex" }
-    normal = waterNormal
+    detail =
+      detailTexture
+      ?? (kind == .foliage || (kind == .pulse && !reactive)
+        ? "materials/util/noise.tex" : nil)
     if kind == .iris && mask == nil { return nil }
     func scalar(_ key: String, _ fallback: Float) -> Float {
       let number =
@@ -101,6 +110,12 @@ struct SceneEffect {
     }
     let strength = scalar(
       "strength", scalar("ripplestrength", scalar("amount", kind == .cursorRipple ? 1 : 0.25)))
+    if kind == .pulse && reactive {
+      let low = min(15, max(0, Int(scalar("frequencymin", 0))))
+      frequencies = low...min(15, max(low, Int(scalar("frequencymax", 1))))
+    } else {
+      frequencies = nil
+    }
     let speed = scalar("speed", scalar("animationspeed", kind == .transform ? 0 : 0.35))
     let direction = scalar("direction", scalar("scrolldirection", 0))
     let center = pair("center", SIMD2(repeating: 0.5))
@@ -119,15 +134,47 @@ struct SceneEffect {
       params[0].y = scalar("strength", scalar("alpha", kind == .pulse ? 0.5 : 1))
       params[1] = SIMD4(Float(tint[0]), Float(tint[1]), Float(tint[2]), scalar("threshold", 0.65))
     }
+    var flags: Float = forceMask == nil ? 0 : 1
+    if kind == .pulse {
+      let bounds = reactive ? pair("audiobounds", SIMD2(0.5, 1)) : pair("bounds", SIMD2(0, 1))
+      params[0].y = scalar("amount", scalar("strength", scalar("alpha", 1)))
+      params[0].z = scalar("speed", 3)
+      params[2] = SIMD4(
+        bounds.x, bounds.y, scalar(reactive ? "audioexponent" : "power", 1), reactive ? 1 : 0)
+      let low = vector(constants["tintlow"], [1, 1, 1])
+      params[3] = SIMD4(Float(low[0]), Float(low[1]), Float(low[2]), scalar("phase", 0))
+      params[1].w = scalar("noiseamount", 0)
+      let combos = passes.first?["combos"] as? JSON
+      flags =
+        (number(combos?["PULSECOLOR"], 1) == 0 ? 0 : 1)
+        + (number(combos?["PULSEALPHA"], 0) == 0 ? 0 : 2)
+    }
+    if kind == .water {
+      params[0].y = scalar("ripplestrength", scalar("strength", scalar("amount", 0.1)))
+      params[0].z = scalar("animationspeed", scalar("speed", 0.15))
+    }
     if kind == .foliage {
-      params[0].z = scalar("speeduv", speed)
+      params[0].y = scalar("strength", 0.4)
+      params[0].z = scalar("speeduv", scalar("speed", 5))
       params[1].y = scalar("power", 1)
+      params[1].w = scalar("ratio", 0.3)
+      params[2].z = scalar("scale", 0.05)
+      params[3].w = scalar("phase", 0.5)
+    }
+    if kind == .iris {
+      params[0].z = scalar("speed", 1)
+      params[1].y = scalar("rough", 0.2)
+      params[1].z = scalar("noiseamount", 0.5)
     }
     if kind == .cursorRipple {
       params[1].y = scalar("ripplespeed", 1)
       params[1].z = scalar("rippledecay", 1)
+      let reflection = passes.compactMap { ($0["combos"] as? JSON)?["REFLECTION"] }.first
+      params[1].w = number(reflection, 1) == 0 ? 0 : 1
     }
-    params.append(SIMD4(reactive ? scalar("audioamount", 1) : 0, 0, 0, forceMask == nil ? 0 : 1))
+    let response =
+      reactive ? scalar("audioamount", 1) : kind == .pulse ? scalar("noisespeed", 0.5) : 0
+    params.append(SIMD4(response, 0, 0, flags))
     parameters = params
   }
 }
@@ -137,19 +184,38 @@ struct SceneEffect {
 private let effectSource = """
   #include <metal_stdlib>
   using namespace metal;
+  float2 gaze(float tick) {
+    return sin(1.9f*tick) + sin(2.5f*tick+float2(1,2));
+  }
+  float sway(float phase, float time, float4 rates, float power) {
+    float4 terms = sin(phase+time*rates);
+    return dot(sign(terms),pow(abs(terms),float4(power)));
+  }
+  // Smooth, repeatable value noise for scenes without the shared noise map.
+  float fallbackNoise(float2 uv) {
+    float2 pos = fract(uv)*32;
+    float2 base = floor(pos);
+    float2 t = smoothstep(0.0f,1.0f,fract(pos));
+    float4 x = fmod(base.x+float4(0,1,0,1),32.0f);
+    float4 y = fmod(base.y+float4(0,0,1,1),32.0f);
+    float4 corners = fract(sin(x*12.9898f+y*78.233f)*43758.5453f);
+    float2 rows = mix(corners.xz,corners.yw,t.x);
+    return mix(rows.x,rows.y,t.y);
+  }
   kernel void animate(texture2d<float> src [[texture(0)]],
                       texture2d<float, access::write> dst [[texture(1)]],
                       array<texture2d<float>, \(SceneEffect.limit)> masks [[texture(2)]],
                       array<texture2d<float>, \(SceneEffect.limit)> normals [[texture(\(2 + SceneEffect.limit))]],
+                      texture2d<float> field [[texture(\(2 + SceneEffect.limit*2))]],
                       constant float4 *params [[buffer(0)]],
                       constant float4 &frame [[buffer(1)]],
                       constant float4 *touches [[buffer(2)]],
-                      constant float2 &cursor [[buffer(3)]],
                       uint2 p [[thread_position_in_grid]]) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler repeatSampler(coord::normalized, address::repeat, filter::linear);
     float2 uv = (float2(p) + 0.5f) / float2(dst.get_width(), dst.get_height());
-    float light = 1.0f;
+    float3 light = 1.0f;
+    float opacity = 1.0f;
     float3 glow = float3(0);
     float2 ripple = float2(0);
     for (int i = int(frame.y) - 1; i >= 0; --i) {
@@ -162,23 +228,51 @@ private let effectSource = """
       float2 warped = uv;
       switch (int(a.x)) {
         case \(SceneEffect.Kind.foliage.rawValue): {
-          // Vary the phase across the mask, with displacement perpendicular
-          // to the scroll direction. Keep the transparent edges anchored.
-          float2 field = uv * float2(frame.z,b.w) / max(0.01f,abs(c.z));
-          float phase = dot(field,axis)+d.w+frame.x*a.z;
-          float sway = sin(phase) + 0.35f*sin(1.83f*phase+field.y);
-          weight = pow(saturate(weight),clamp(b.y,0.1f,4.0f));
-          warped += float2(-axis.y/frame.z,axis.x)*amp*0.009f*sway;
+          if (weight == 0) break;
+          float2 vertical = float2(-axis.y,axis.x);
+          float ratio = clamp(frame.z*b.w,0.05f,20.0f);
+          float2 direction = float2(dot(axis,float2(1/ratio,ratio)),dot(vertical,float2(1/ratio,ratio)));
+          float noise = params[i*5+4].z > 0 ? normals[i].sample(repeatSampler,uv*c.z).g : fallbackNoise(uv*c.z);
+          float phase = (6.283185f*noise + 10*dot(uv,axis)+5*dot(uv,vertical))*d.w;
+          float power = clamp(b.y,0.001f,4.0f);
+          float2 motion = float2(
+            sway(phase,frame.x*a.z,float4(1,-0.16161616f,1.0f/120,-1.0f/5040),power),
+            sway(phase+0.4f,frame.x*a.z,float4(-0.5f,1.0f/24,-1.0f/720,1.0f/40320),power));
+          warped += direction*motion*amp*amp*0.005f;
           break;
         }
-        case \(SceneEffect.Kind.iris.rawValue):
-          warped -= (cursor-0.5f)*clamp(c.zw,-2.0f,2.0f)*0.02f;
+        case \(SceneEffect.Kind.iris.rawValue): {
+          if (weight == 0) break;
+          float clock = frame.x*a.z+d.w;
+          float transition = 0.5f-0.5f*cos(fract(clock)*3.14159265f);
+          float blend = smoothstep(1-clamp(b.y,0.001f,1.0f),1.0f,transition);
+          float2 look = mix(gaze(floor(clock)),gaze(floor(clock)+1),blend);
+          look += b.z*float2(sin(clock),cos(clock));
+          warped += look*c.zw*0.001f;
           break;
+        }
         case \(SceneEffect.Kind.cursorRipple.rawValue):
+          if (!is_null_texture(field)) {
+            float4 pressure = field.sample(linearSampler,uv);
+            float4 energy = pressure*pressure;
+            warped -= (energy.xy-energy.zw)*0.1f*params[i*5+4].y;
+            weight = 1;
+          }
           break;
         case \(SceneEffect.Kind.pulse.rawValue): {
-          float pulse = params[i*5+4].x != 0 ? audio : 0.5f + 0.5f*sin(t);
-          glow += weight*amp*pulse*b.rgb*0.5f;
+          float4 options = params[i*5+4];
+          float input = c.w > 0 ? options.z : 0.5f + 0.5f*sin(frame.x*a.z+d.w);
+          float value = smoothstep(c.x,max(c.x+0.0001f,c.y),input);
+          if (c.w == 0) {
+            value *= a.y;
+            if (b.w != 0) {
+              float2 pos = frame.x*options.x/float2(12,36);
+              value += b.w*(options.z > 0 ? normals[i].sample(repeatSampler,pos).r : fallbackNoise(pos));
+            }
+          }
+          float pulse = pow(max(0.0f,value),clamp(c.z,0.001f,4.0f)) * (c.w > 0 ? options.x : 1);
+          if (int(options.w) & 1) light *= mix(float3(1), d.rgb + pulse*b.rgb, weight);
+          if (int(options.w) & 2) opacity *= mix(1.0f,saturate(pulse),weight);
           break;
         }
         case \(SceneEffect.Kind.bloom.rawValue):
@@ -196,10 +290,13 @@ private let effectSource = """
         case \(SceneEffect.Kind.water.rawValue): {
           float2 v = (uv - axis * frame.x * b.z) * float2(1, b.w) * max(abs(c.z), 0.1f);
           if (params[i*5+4].z > 0) {
-            float2 flow = axis * frame.x * a.z;
-            float2 n1 = normals[i].sample(repeatSampler,v+flow).rg;
-            float2 n2 = normals[i].sample(repeatSampler,v*1.37f-flow).rg;
-            warped += (n1+n2-1)*amp*0.085f/float2(frame.z,1);
+            if (weight == 0) break;
+            float2 scroll = float2(axis.y,axis.x)*b.z*b.z*frame.x;
+            float drift = a.z*a.z*frame.x;
+            float2 tile = float2(frame.z,b.w)*c.z;
+            float3 n = normals[i].sample(repeatSampler,(uv+scroll+drift)*tile).rgb*2-1;
+            n.xy += normals[i].sample(repeatSampler,(uv*1.333f+scroll-drift)*tile).rg*2-1;
+            warped += n.xy * (amp*amp/max(0.0001f,length(n)));
           } else {
             warped += 0.025f*amp*float2(sin(v.y*42+t+sin(v.x*17-t)),cos(v.x*31-t+sin(v.y*37+t)));
           }
@@ -246,7 +343,7 @@ private let effectSource = """
           warped += amp*0.045f*sin(uv.yx*18+t+cos(uv.xy*11-t));
           break;
       }
-      if (params[i*5+4].y != 0 && touches[0].z < 1.0f) {
+      if (is_null_texture(field) && params[i*5+4].y != 0 && touches[0].z < 1.0f) {
         bool explicitRipple = int(a.x) == \(SceneEffect.Kind.cursorRipple.rawValue);
         bool forceMask = params[i*5+4].w > 0;
         bool flowMask = int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0;
@@ -292,7 +389,7 @@ private let effectSource = """
       uv = mix(uv, warped, weight);
     }
     float4 color = src.sample(linearSampler, uv+ripple);
-    dst.write(float4(clamp(color.rgb*light+glow*color.a,0.0f,color.a),color.a),p);
+    dst.write(opacity*float4(clamp(color.rgb*light+glow*color.a,0.0f,color.a),color.a),p);
   }
   """
 
@@ -301,6 +398,7 @@ final class EffectGPU: Sendable {
   let device: MTLDevice
   let queue: MTLCommandQueue
   let pipeline: MTLComputePipelineState
+  let ripples: RippleKernels?
 
   init() throws {
     guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue(),
@@ -310,6 +408,7 @@ final class EffectGPU: Sendable {
     device = gpu
     self.queue = queue
     pipeline = try gpu.makeComputePipelineState(function: kernel)
+    ripples = try? RippleKernels(gpu)
   }
 
   func upload(_ image: CGImage) -> MTLTexture? {
@@ -346,6 +445,7 @@ struct EffectStack: @unchecked Sendable {
   private let masks: [MTLTexture]
   private let normals: [MTLTexture]
   private let parameters: [SIMD4<Float>]
+  private let pulseBands: [Int: ClosedRange<Int>]
   let interactive: Bool
   let rippleInterval: Float?
   // At most one second of wake at the shortest sample interval (90 ms).
@@ -371,6 +471,7 @@ struct EffectStack: @unchecked Sendable {
       let constants: JSON = [
         "strength": number(general?["bloomstrength"], 1),
         "threshold": number(general?["bloomthreshold"], 0.65),
+        "color": general?["bloomtint"] ?? "1 1 1",
       ]
       if let bloom = SceneEffect([
         "file": "effects/bloom/effect.json",
@@ -396,7 +497,7 @@ struct EffectStack: @unchecked Sendable {
     var masks = [MTLTexture]()
     var normals = [MTLTexture]()
     var params = [SIMD4<Float>]()
-    var tracksIris = false
+    var pulseBands = [Int: ClosedRange<Int>]()
     var rippleInterval: Float?
     var animated = false
     var reactive = false
@@ -412,7 +513,8 @@ struct EffectStack: @unchecked Sendable {
         masks.append(source)
       }
       params += effect.parameters
-      if let path = effect.normal,
+      if let range = effect.frequencies { pulseBands[params.count - 1] = range }
+      if let path = effect.detail,
         let normal = try? Texture(assets.read(path, limit: 16 << 20)).images.first,
         normal.width * normal.height * 4 <= budget - used, let texture = gpu.upload(normal)
       {
@@ -423,7 +525,11 @@ struct EffectStack: @unchecked Sendable {
         normals.append(source)
       }
       reactive = reactive || effect.reactive
-      if effect.parameters[0].z != 0 && ![.bloom, .rays].contains(effect.kind)
+      let noiseMotion =
+        effect.kind == .pulse && effect.parameters[1].w != 0 && effect.parameters[4].x != 0
+      if (noiseMotion || effect.parameters[0].z != 0
+        || (effect.kind == .water && effect.parameters[1].z != 0))
+        && ![.bloom, .rays].contains(effect.kind)
         && !(effect.kind == .pulse && effect.reactive)
       {
         animated = true
@@ -434,8 +540,6 @@ struct EffectStack: @unchecked Sendable {
       } else if !explicitRipple && [.water, .waves, .flow].contains(effect.kind) {
         params[params.count - 1].y = 1
         rippleInterval = 0.15
-      } else if effect.kind == .iris {
-        tracksIris = true
       }
     }
     guard !params.isEmpty || renderer != nil else { return nil }
@@ -444,16 +548,36 @@ struct EffectStack: @unchecked Sendable {
     self.masks = masks
     self.normals = normals
     parameters = params
+    self.pulseBands = pulseBands
     self.rippleInterval = rippleInterval
-    interactive = tracksIris || rippleInterval != nil
+    interactive = rippleInterval != nil
     self.reactive = reactive
     self.animated = animated || interactive || renderer != nil
     bytes = used
   }
 
+  func makeField() -> RippleField? {
+    let indices = masks.indices.filter {
+      Int(parameters[$0 * 5].x) == SceneEffect.Kind.cursorRipple.rawValue
+    }
+    guard indices.count == 1, let index = indices.first, rippleInterval != nil else { return nil }
+    let i = index * 5
+    let mask = parameters[i].w != 0
+    // Legacy forward coverage masks retain the stateless wake fallback.
+    guard !mask || parameters[i + 4].w > 0 else { return nil }
+    let options = parameters[i + 1]
+    return RippleField(
+      gpu: gpu, aspect: Float(source.width) / Float(source.height),
+      mask: mask ? masks[index] : nil,
+      options: SIMD4(
+        max(0, parameters[i + 2].z),
+        max(0, options.y), max(0, options.z), options.w))
+  }
+
   func encode(
     to output: MTLTexture, time: Float, touch: SIMD4<Float>, level: Float = 0,
-    cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = []
+    cursor: SIMD2<Float>? = nil, history: [SIMD4<Float>] = [], field: RippleField? = nil,
+    bands: SIMD16<Float>? = nil
   )
     -> MTLCommandBuffer?
   {
@@ -461,23 +585,30 @@ struct EffectStack: @unchecked Sendable {
     if let puppet {
       return puppet.encode(command, source: source, target: output, time: time) ? command : nil
     }
+    if let field, !field.advance(command, time: time, cursor: cursor) { return nil }
     guard let encoder = command.makeComputeCommandEncoder()
     else { return nil }
     encoder.setComputePipelineState(gpu.pipeline)
     encoder.setTexture(source, index: 0)
     encoder.setTexture(output, index: 1)
+    encoder.setTexture(field?.texture, index: 2 + SceneEffect.limit * 2)
     for i in 0..<SceneEffect.limit {
       encoder.setTexture(i < masks.count ? masks[i] : source, index: i + 2)
       encoder.setTexture(i < normals.count ? normals[i] : source, index: i + 2 + SceneEffect.limit)
     }
-    parameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+    var uniforms = parameters
+    for (index, range) in pulseBands {
+      uniforms[index].z =
+        bands.map { spectrum in
+          range.reduce(Float.zero) { $0 + spectrum[$1] } / Float(range.count)
+        } ?? level
+    }
+    uniforms.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
     var frame = SIMD4(time, Float(masks.count), Float(output.width) / Float(output.height), level)
     var touches = [touch] + history.prefix(Self.historyLimit)
     touches[0].w = Float(touches.count - 1)
     encoder.setBytes(&frame, length: 16, index: 1)
     touches.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
-    var cursor = cursor
-    encoder.setBytes(&cursor, length: 8, index: 3)
     encoder.dispatchThreads(
       MTLSize(width: output.width, height: output.height, depth: 1),
       threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
@@ -487,7 +618,7 @@ struct EffectStack: @unchecked Sendable {
 }
 
 // The render queue may only acquire drawables. All layer mutations stay on the main actor.
-private struct DrawableSource: @unchecked Sendable {
+struct DrawableSource: @unchecked Sendable {
   private let layer: CAMetalLayer
   init(_ layer: CAMetalLayer) { self.layer = layer }
   func next() -> CAMetalDrawable? { layer.nextDrawable() }
@@ -497,6 +628,7 @@ private struct DrawableSource: @unchecked Sendable {
 @MainActor
 final class EffectSurface {
   private let stack: EffectStack
+  private let field: RippleField?
   private let surface = CAMetalLayer()
   private let fallback: CGImage
   private let start = CACurrentMediaTime()
@@ -506,12 +638,13 @@ final class EffectSurface {
   private var busy = false
   private var stopped = false
   private var rendered = false
-  private var lastLevel: Float = 0
+  private var lastLevels = SceneAudio.Levels()
   private static let worker = DispatchQueue(
     label: "local.macwallpaperengine.effects", qos: .userInitiated)
 
   init(_ stack: EffectStack, parent: CALayer, image: CGImage) {
     self.stack = stack
+    field = stack.makeField()
     fallback = image
     surface.device = stack.gpu.device
     surface.pixelFormat = .bgra8Unorm
@@ -527,14 +660,14 @@ final class EffectSurface {
     parent.addSublayer(surface)
   }
 
-  func draw(mouse: CGPoint?, root: CALayer, level: Float = 0) {
-    guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevel != level)
+  func draw(mouse: CGPoint?, root: CALayer, levels: SceneAudio.Levels = SceneAudio.Levels()) {
+    guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevels != levels)
     else { return }
     let time = Float(CACurrentMediaTime() - start)
     let uv = mouse.flatMap {
       Desktop.normalized(surface.convert($0, from: root), in: surface.bounds)
     }
-    if let interval = stack.rippleInterval {
+    if field == nil, let interval = stack.rippleInterval {
       if let mouse, let uv, let previous = lastMouse {
         if time - ripple.z >= interval, hypot(mouse.x - previous.x, mouse.y - previous.y) >= 4 {
           previousRipples.insert(ripple, at: 0)
@@ -554,14 +687,14 @@ final class EffectSurface {
     let history = previousRipples.prefix { time - $0.z < 1 }.map {
       SIMD4($0.x, $0.y, time - $0.z, 0)
     }
-    let cursor = SIMD2(Float(uv?.x ?? 0.5), Float(1 - (uv?.y ?? 0.5)))
+    let cursor = uv.map { SIMD2(Float($0.x), Float(1 - $0.y)) }
     busy = true
     let source = DrawableSource(surface)
-    Self.worker.async { [weak self, source, stack] in
+    Self.worker.async { [weak self, source, stack, field] in
       guard let drawable = source.next(),
         let command = stack.encode(
-          to: drawable.texture, time: time, touch: touch, level: level, cursor: cursor,
-          history: history)
+          to: drawable.texture, time: time, touch: touch, level: levels.overall, cursor: cursor,
+          history: history, field: field, bands: levels.bands)
       else {
         DispatchQueue.main.async { [weak self] in self?.busy = false }
         return
@@ -577,7 +710,7 @@ final class EffectSurface {
             return
           }
           self.rendered = true
-          self.lastLevel = level
+          self.lastLevels = levels
           if self.surface.superlayer?.contents != nil {
             CATransaction.begin()
             CATransaction.setDisableActions(true)

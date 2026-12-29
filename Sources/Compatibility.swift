@@ -134,7 +134,7 @@ struct Compatibility {
         }
         hasOverlay = true
         if group.rope && group.emitters.contains(where: group.tracks) {
-          supported.insert("Continuous pointer trail")
+          supported.insert("Curved particle trail (approximate)")
         }
         supported.insert(
           group.emitters.contains(where: group.tracks)
@@ -161,6 +161,11 @@ struct Compatibility {
             supported.insert("Metal approximation: \(known.name)")
             approximate = true
             if known.reactive { audio = true }
+            if known.frequencies != nil { supported.insert("Pulse frequency bands (opt-in)") }
+            if known.kind == .iris { supported.insert("Timed iris movement") }
+            if known.kind == .cursorRipple && known.parameters[0].y > 0 {
+              supported.insert("Pointer wake (approximate)")
+            }
           }
           continue
         }

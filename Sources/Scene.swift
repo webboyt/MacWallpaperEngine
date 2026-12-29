@@ -341,7 +341,7 @@ struct Scene {
       for particle in particles[index] ?? [] {
         particle.render(
           in: root, size: size, scale: scale, trails: &trails, remaining: &remaining,
-          overlays: overlays)
+          overlays: overlays, general: general)
       }
       for clock in clocks[index] ?? [] {
         overlays.clocks.append(ClockLayer(clock, in: root, size: size, scale: scale))

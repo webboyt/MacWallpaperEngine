@@ -7,7 +7,7 @@ https://github.com/Almamu/linux-wallpaperengine
 Revision: a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe
 Contributors: https://github.com/Almamu/linux-wallpaperengine/graphs/contributors
 
-Modified 2026-12-28 for Mac Wallpaper Engine
+Modified 2026-12-29 for Mac Wallpaper Engine
 https://github.com/webboyt/MacWallpaperEngine
 
 The macOS port was entirely AI-generated under human direction. The build
@@ -57,6 +57,9 @@ display's usable desktop area in both fill and fit modes.
 On 2026-12-28 the port corrected cursor ripple force masks, recognized both
 water texture orders using TEX addressing flags and strengthened pointer wakes.
 On 2026-12-28 the port softened pointer trail edges and rounded sharp turns.
+On 2026-12-29 the port added native Metal particle ribbons and per-display
+cursor wave simulation. It revised timed iris motion, foliage sway, water
+normal sampling, bloom tint and opt-in frequency-band pulse response.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

@@ -113,7 +113,7 @@ final class Desktop {
       }
       if !scripts.isEmpty { updatePointer(NSEvent.mouseLocation) }
       if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty || !scripts.isEmpty
-        || !overlays.ropes.isEmpty
+        || overlays.trailCount > 0
       {
         trackPointer()
       }
@@ -137,16 +137,17 @@ final class Desktop {
     let point = Self.normalized(mouse, in: area)
     if let root = sceneRoot {
       let local = point.map { CGPoint(x: $0.x * area.width, y: $0.y * area.height) }
-      if !scripts.isEmpty || !overlays.ropes.isEmpty {
+      if !scripts.isEmpty || overlays.trailCount > 0 {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let time = CACurrentMediaTime() - startTime
         for script in scripts { script.update(local, root: root, time: time) }
         for rope in overlays.ropes { rope.update(local, time: time) }
+        for ribbon in overlays.ribbons { ribbon.update(local, time: time) }
         CATransaction.commit()
       }
-      let level = audio?.level ?? 0
-      for surface in surfaces { surface.draw(mouse: local, root: root, level: level) }
+      let levels = audio?.levels ?? SceneAudio.Levels()
+      for surface in surfaces { surface.draw(mouse: local, root: root, levels: levels) }
     }
     guard point != lastPointer else { return }
     if let web {
@@ -206,6 +207,8 @@ final class Desktop {
     timer?.invalidate()
     clockTimer?.invalidate()
     overlays.clocks.removeAll()
+    for ribbon in overlays.ribbons { ribbon.stop() }
+    overlays.ribbons.removeAll()
     overlays.ropes.removeAll()
     sceneRoot = nil
     for surface in surfaces { surface.stop() }
