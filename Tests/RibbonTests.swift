@@ -42,8 +42,11 @@ func testRibbon() throws {
   descriptor.storageMode = .shared
   descriptor.usage = .renderTarget
   let target = renderer.gpu.device.makeTexture(descriptor: descriptor)!
+  let buffer = renderer.gpu.device.makeBuffer(
+    length: held.count * MemoryLayout<RibbonVertex>.stride, options: .storageModeShared)!
   let command = renderer.encode(
-    held, size: SIMD2(128, 64), material: SIMD4(style.gain, 1, 0, 0), sprite: nil, output: target)!
+    held, size: SIMD2(128, 64), material: SIMD4(style.gain, 1, 0, 0), sprite: nil, output: target,
+    vertexBuffer: buffer)!
   command.commit()
   command.waitUntilCompleted()
   if let error = command.error { throw error }
@@ -55,5 +58,12 @@ func testRibbon() throws {
     pixels[center] == 0 && (110...135).contains(pixels[center + 1]) && pixels[center + 2] > 230)
   let width = (0..<64).filter { pixels[($0 * 128 + 104) * 4 + 2] > 120 }.count
   precondition((4...6).contains(width))
+  let dim = renderer.encode(
+    held, size: SIMD2(128, 64), material: .zero, sprite: nil, output: target, vertexBuffer: buffer)!
+  dim.commit()
+  dim.waitUntilCompleted()
+  if let error = dim.error { throw error }
+  target.getBytes(&pixels, bytesPerRow: 512, from: MTLRegionMake2D(0, 0, 128, 64), mipmapLevel: 0)
+  precondition(pixels[center + 2] == 0)
   print("Metal trail width, tint, gain, interpolation, opacity and reset passed")
 }

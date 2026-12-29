@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import Metal
 import QuartzCore
@@ -418,7 +419,7 @@ final class EffectGPU: Sendable {
     ripples = try? RippleKernels(gpu)
   }
 
-  func upload(_ image: CGImage) -> MTLTexture? {
+  func upload(_ image: CGImage, redOnly: Bool = false) -> MTLTexture? {
     // Keep normalized mask and pointer coordinates intact on large scene images.
     // Fit within the existing per-upload limits without dropping every interaction.
     let width = Double(image.width)
@@ -435,13 +436,59 @@ final class EffectGPU: Sendable {
     else { return nil }
     context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
     let desc = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .rgba8Unorm,
+      pixelFormat: redOnly ? .r8Unorm : .rgba8Unorm,
       width: w, height: h, mipmapped: false)
     desc.storageMode = .shared
     guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-    texture.replace(
-      region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: pixels, bytesPerRow: w * 4)
+    let region = MTLRegionMake2D(0, 0, w, h)
+    defer { withExtendedLifetime(context) {} }
+    if redOnly {
+      // Extract after colour conversion and premultiplication to preserve
+      // exactly what the shader would have sampled from the RGBA texture.
+      var input = vImage_Buffer(data: pixels, height: UInt(h), width: UInt(w), rowBytes: w * 4)
+      var red = vImage_Buffer()
+      guard vImageBuffer_Init(&red, UInt(h), UInt(w), 8, 0) == kvImageNoError else { return nil }
+      defer { free(red.data) }
+      guard vImageExtractChannel_ARGB8888(&input, &red, 0, 0) == kvImageNoError else { return nil }
+      texture.replace(
+        region: region, mipmapLevel: 0, withBytes: red.data, bytesPerRow: red.rowBytes)
+    } else {
+      texture.replace(region: region, mipmapLevel: 0, withBytes: pixels, bytesPerRow: w * 4)
+    }
     return texture
+  }
+}
+
+// Scoped to a single scene load. Never share mutable targets or simulations.
+final class EffectTextures {
+  private var images = [ObjectIdentifier: (CGImage, MTLTexture)]()
+  private var maps = [String: (texture: MTLTexture, bytes: Int)]()
+
+  func source(_ image: CGImage, gpu: EffectGPU) -> MTLTexture? {
+    let id = ObjectIdentifier(image)
+    if let saved = images[id] { return saved.1 }
+    guard let texture = gpu.upload(image) else { return nil }
+    return texture
+  }
+
+  func retain(_ image: CGImage, texture: MTLTexture) {
+    images[ObjectIdentifier(image)] = (image, texture)
+  }
+
+  func map(_ path: String, assets: Assets, gpu: EffectGPU, redOnly: Bool, limit: Int, budget: Int)
+    -> (texture: MTLTexture, bytes: Int)?
+  {
+    let key = "\(limit):\(redOnly):\(path)"
+    if let saved = maps[key] { return saved.bytes <= budget ? saved : nil }
+    return autoreleasepool {
+      guard let image = try? Texture(assets.read(path, limit: limit)).images.first else {
+        return nil
+      }
+      let bytes = image.width * image.height * 4
+      guard bytes <= budget, let texture = gpu.upload(image, redOnly: redOnly) else { return nil }
+      maps[key] = (texture, bytes)
+      return (texture, bytes)
+    }
   }
 }
 
@@ -470,18 +517,19 @@ struct EffectStack: @unchecked Sendable {
   private let normals: [MTLTexture]
   private var parameters: [SIMD4<Float>]
   private let pulseBands: [Int: ClosedRange<Int>]
-  let interactive: Bool
-  let rippleInterval: Float?
+  var interactive: Bool { rippleInterval != nil }
+  private(set) var rippleInterval: Float?
   // At most one second of wake at the shortest sample interval (90 ms).
   static let historyLimit = 11
-  let animated: Bool
-  let reactive: Bool
+  var animated: Bool { continuous || interactive }
+  private(set) var continuous = false
+  private(set) var reactive = false
   let bytes: Int
   private let puppet: PuppetRenderer?
 
   init?(
     _ object: JSON, image: CGImage, assets: Assets, budget: Int = 256 << 20, general: JSON? = nil,
-    puppet path: String? = nil, layer: Int = 0
+    puppet path: String? = nil, layer: Int = 0, textures: EffectTextures = EffectTextures()
   ) {
     let definitions = object["effects"] as? [JSON] ?? []
     // An explicit pointer pass, even if disabled, owns the interaction switch.
@@ -510,7 +558,7 @@ struct EffectStack: @unchecked Sendable {
     }
     var used = image.width * image.height * 4
     guard !effects.isEmpty || path != nil, used <= budget, let gpu = EffectGPU.shared,
-      let source = gpu.upload(image)
+      let source = textures.source(image, gpu: gpu)
     else { return nil }
     let dims = vector(object["size"], [CGFloat(image.width), CGFloat(image.height)])
     let renderer = path.flatMap { Puppet.load($0, object: object, assets: assets) }.flatMap {
@@ -526,28 +574,27 @@ struct EffectStack: @unchecked Sendable {
     var normals = [MTLTexture]()
     var params = [SIMD4<Float>]()
     var pulseBands = [Int: ClosedRange<Int>]()
-    var rippleInterval: Float?
-    var animated = false
-    var reactive = false
     for effect in effects.prefix(SceneEffect.limit) {
       if let path = effect.mask {
-        guard let mask = try? Texture(assets.read(path, limit: 64 << 20)).images.first,
-          mask.width * mask.height * 4 <= budget - used,
-          let texture = gpu.upload(mask)
+        guard
+          let mask = textures.map(
+            path, assets: assets, gpu: gpu, redOnly: effect.kind != .flow,
+            limit: 64 << 20, budget: budget - used)
         else { continue }
-        used += mask.width * mask.height * 4
-        masks.append(texture)
+        used += mask.bytes
+        masks.append(mask.texture)
       } else {
         masks.append(source)
       }
       params += effect.parameters
       if let range = effect.frequencies { pulseBands[params.count - 1] = range }
       if let path = effect.detail,
-        let normal = try? Texture(assets.read(path, limit: 16 << 20)).images.first,
-        normal.width * normal.height * 4 <= budget - used, let texture = gpu.upload(normal)
+        let normal = textures.map(
+          path, assets: assets, gpu: gpu, redOnly: false,
+          limit: 16 << 20, budget: budget - used)
       {
-        used += normal.width * normal.height * 4
-        normals.append(texture)
+        used += normal.bytes
+        normals.append(normal.texture)
         params[params.count - 1].z = 1
       } else {
         normals.append(source)
@@ -556,36 +603,42 @@ struct EffectStack: @unchecked Sendable {
         Control(
           id: "\(layer):\(effect.slot):\(effect.name)", kind: effect.kind,
           reactive: effect.reactive, mapped: params[params.count - 1].z > 0, layer: layer))
-      reactive = reactive || effect.reactive
-      let noiseMotion =
-        effect.kind == .pulse && effect.parameters[1].w != 0 && effect.parameters[4].x != 0
-      if (noiseMotion || effect.parameters[0].z != 0
-        || (effect.kind == .water && effect.parameters[1].z != 0))
-        && ![.bloom, .rays].contains(effect.kind)
-        && !(effect.kind == .pulse && effect.reactive)
-      {
-        animated = true
-      }
       if effect.kind == .cursorRipple {
         params[params.count - 1].y = min(2, max(0, effect.parameters[0].y))
-        if params[params.count - 1].y > 0 { rippleInterval = 0.09 }
       } else if !explicitRipple && [.water, .waves, .flow].contains(effect.kind) {
         params[params.count - 1].y = 1
-        rippleInterval = 0.15
       }
     }
     guard !params.isEmpty || renderer != nil else { return nil }
+    textures.retain(image, texture: source)
     self.gpu = gpu
     self.source = source
     self.masks = masks
     self.normals = normals
     parameters = params
     self.pulseBands = pulseBands
-    self.rippleInterval = rippleInterval
-    interactive = rippleInterval != nil
-    self.reactive = reactive
-    self.animated = animated || interactive || renderer != nil
     bytes = used
+    updateActivity()
+  }
+
+  private mutating func updateActivity() {
+    continuous = puppet != nil
+    reactive = false
+    rippleInterval = nil
+    for (index, control) in controls.enumerated() {
+      let i = index * 5
+      guard parameters[i].x != 0 else { continue }
+      let kind = control.kind
+      reactive = reactive || control.reactive
+      if parameters[i + 4].y > 0 { rippleInterval = kind == .cursorRipple ? 0.09 : 0.15 }
+      if [.bloom, .rays, .cursorRipple].contains(kind) || (kind == .pulse && control.reactive) {
+        continue
+      }
+      let noise = kind == .pulse && parameters[i + 1].w != 0 && parameters[i + 4].x != 0
+      if noise || parameters[i].z != 0 || (kind == .water && parameters[i + 1].z != 0) {
+        continuous = true
+      }
+    }
   }
 
   // Copy only the uniforms. The original stack and all project textures remain
@@ -635,6 +688,7 @@ struct EffectStack: @unchecked Sendable {
         if control.kind == .pulse { result.parameters[i + 4].x *= speed }
       }
     }
+    result.updateActivity()
     return result
   }
 
@@ -659,7 +713,7 @@ struct EffectStack: @unchecked Sendable {
   func encode(
     to output: MTLTexture, time: Float, touch: SIMD4<Float>, level: Float = 0,
     cursor: SIMD2<Float>? = nil, history: [SIMD4<Float>] = [], field: RippleField? = nil,
-    bands: SIMD16<Float>? = nil
+    bands: SIMD16<Float>? = nil, idleSample: Float? = nil
   )
     -> MTLCommandBuffer?
   {
@@ -667,13 +721,15 @@ struct EffectStack: @unchecked Sendable {
     if let puppet {
       return puppet.encode(command, source: source, target: output, time: time) ? command : nil
     }
-    if let field, !field.advance(command, time: time, cursor: cursor) { return nil }
+    if let field, !field.advance(command, time: time, cursor: cursor, idleSample: idleSample) {
+      return nil
+    }
     guard let encoder = command.makeComputeCommandEncoder()
     else { return nil }
     encoder.setComputePipelineState(gpu.pipeline)
     encoder.setTexture(source, index: 0)
     encoder.setTexture(output, index: 1)
-    encoder.setTexture(field?.texture, index: 2 + SceneEffect.limit * 2)
+    encoder.setTexture(field?.activeTexture, index: 2 + SceneEffect.limit * 2)
     for i in 0..<SceneEffect.limit {
       encoder.setTexture(i < masks.count ? masks[i] : source, index: i + 2)
       encoder.setTexture(i < normals.count ? normals[i] : source, index: i + 2 + SceneEffect.limit)
@@ -687,10 +743,16 @@ struct EffectStack: @unchecked Sendable {
     }
     uniforms.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
     var frame = SIMD4(time, Float(masks.count), Float(output.width) / Float(output.height), level)
-    var touches = [touch] + history.prefix(Self.historyLimit)
-    touches[0].w = Float(touches.count - 1)
     encoder.setBytes(&frame, length: 16, index: 1)
-    touches.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
+    if history.isEmpty || field != nil {
+      var single = field == nil ? touch : SIMD4(0, 0, 2, 0)
+      single.w = 0
+      encoder.setBytes(&single, length: 16, index: 2)
+    } else {
+      var touches = [touch] + history.prefix(Self.historyLimit)
+      touches[0].w = Float(touches.count - 1)
+      touches.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
+    }
     encoder.dispatchThreads(
       MTLSize(width: output.width, height: output.height, depth: 1),
       threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
@@ -715,7 +777,9 @@ final class EffectSurface {
   private var revision = 0
   private let surface = CAMetalLayer()
   private let fallback: CGImage
-  private let start = CACurrentMediaTime()
+  private var settling = false
+  private var idleSample: Float?
+  private var lastUV: CGPoint?
   private var ripple = SIMD4<Float>(0, 0, -2, 0)
   private var previousRipples = [SIMD4<Float>]()
   private var lastMouse: CGPoint?
@@ -725,6 +789,12 @@ final class EffectSurface {
   private var lastLevels = SceneAudio.Levels()
   private static let worker = DispatchQueue(
     label: "local.macwallpaperengine.effects", qos: .userInitiated)
+
+  var reactive: Bool { stack.reactive }
+  func needsFrames(audio: Bool) -> Bool {
+    !stopped
+      && (!rendered || stack.animated || (stack.reactive && (audio || lastLevels != .init())))
+  }
 
   init(_ stack: EffectStack, parent: CALayer, image: CGImage, motion: Appearance.Motion = .init()) {
     original = stack
@@ -754,24 +824,28 @@ final class EffectSurface {
       previousRipples.removeAll()
       ripple.z = -2
       lastMouse = nil
+      lastUV = nil
+      settling = false
+      idleSample = nil
     }
     revision += 1
     rendered = false
   }
 
-  func draw(mouse: CGPoint?, root: CALayer, levels: SceneAudio.Levels = SceneAudio.Levels()) {
+  func draw(mouse: CGPoint?, root: CALayer, levels: SceneAudio.Levels = .init(), time: Float = 0) {
     guard !busy, !stopped, !rendered || stack.animated || (stack.reactive && lastLevels != levels)
     else { return }
-    let time = Float(CACurrentMediaTime() - start)
-    let uv = mouse.flatMap {
+    let uv = (stack.interactive ? mouse : nil).flatMap {
       Desktop.normalized(surface.convert($0, from: root), in: surface.bounds)
     }
+    if field != nil && uv != lastUV { settling = true }
     if field == nil, let interval = stack.rippleInterval {
       if let mouse, let uv, let previous = lastMouse {
         if time - ripple.z >= interval, hypot(mouse.x - previous.x, mouse.y - previous.y) >= 4 {
           previousRipples.insert(ripple, at: 0)
           if previousRipples.count > EffectStack.historyLimit { previousRipples.removeLast() }
           ripple = SIMD4(Float(uv.x), Float(1 - uv.y), time, 0)
+          settling = true
           lastMouse = mouse
         }
       } else {
@@ -783,21 +857,26 @@ final class EffectSurface {
       }
     }
     let touch = SIMD4(ripple.x, ripple.y, time - ripple.z, 0)
+    if rendered && !stack.continuous && !settling && (!stack.reactive || lastLevels == levels) {
+      idleSample = time
+      return
+    }
     let history = previousRipples.prefix { time - $0.z < 1 }.map {
       SIMD4($0.x, $0.y, time - $0.z, 0)
     }
     let cursor = uv.map { SIMD2(Float($0.x), Float(1 - $0.y)) }
     busy = true
     let source = DrawableSource(surface)
-    Self.worker.async { [weak self, source, stack, field, revision] in
+    Self.worker.async { [weak self, source, stack, field, revision, idleSample] in
       guard let drawable = source.next(),
         let command = stack.encode(
           to: drawable.texture, time: time, touch: touch, level: levels.overall, cursor: cursor,
-          history: history, field: field, bands: levels.bands)
+          history: history, field: field, bands: levels.bands, idleSample: idleSample)
       else {
         DispatchQueue.main.async { [weak self] in self?.busy = false }
         return
       }
+      let active = field == nil ? touch.z < 1 : field?.activeTexture != nil
       command.present(drawable)
       command.addCompletedHandler { [weak self] buffer in
         let failed = buffer.status == .error
@@ -809,6 +888,9 @@ final class EffectSurface {
             return
           }
           guard self.revision == revision else { return }
+          self.settling = active
+          self.lastUV = uv
+          self.idleSample = nil
           self.rendered = true
           self.lastLevels = levels
           if self.surface.superlayer?.contents != nil {

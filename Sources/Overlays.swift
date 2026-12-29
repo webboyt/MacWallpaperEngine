@@ -48,6 +48,7 @@ struct SceneClock {
 final class ClockLayer {
   let layer = CAShapeLayer()
   private let clock: SceneClock
+  var showsSeconds: Bool { clock.options["showSeconds"] as? Bool == true }
   private let font: CTFont
   private var last = ""
 

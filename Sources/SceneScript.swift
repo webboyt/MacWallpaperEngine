@@ -4,6 +4,7 @@ import AppKit
 final class ScriptLayer {
   private let layer: CALayer
   private let scripts: [String: SceneScript]
+  private let continuous: Bool
   private let properties: JSON
   private let size: CGSize
   private let scale: CGFloat
@@ -19,6 +20,7 @@ final class ScriptLayer {
   ) {
     self.layer = layer
     self.scripts = item.scripts
+    continuous = item.scripts.values.contains { $0.handlers["update"] != nil }
     self.properties = properties
     self.size = size
     self.scale = scale
@@ -43,6 +45,10 @@ final class ScriptLayer {
       x: (cursor.x - center.x) / scale + size.width / 2,
       y: (cursor.y - center.y) / scale + size.height / 2)
     let hit = mouse.map { layer.bounds.contains(layer.convert($0, from: root)) } ?? false
+    if !continuous && lastTime != nil && mouse == lastCursor && inside == hit {
+      lastTime = time
+      return
+    }
     var events = lastTime == nil ? ["init", "applyUserProperties"] : []
     if hit != inside { events.append(hit ? "cursorEnter" : "cursorLeave") }
     if hit && mouse != lastCursor { events.append("cursorMove") }

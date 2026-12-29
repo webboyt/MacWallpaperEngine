@@ -57,7 +57,15 @@ func movie(_ url: URL) throws {
   var buffer: CVPixelBuffer?
   precondition(
     CVPixelBufferCreate(nil, 128, 128, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+  let deadline = Date().addingTimeInterval(10)
   for i in 0..<3 {
+    while !input.isReadyForMoreMediaData && writer.status == .writing && Date() < deadline {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+    }
+    guard input.isReadyForMoreMediaData else {
+      writer.cancelWriting()
+      throw Failure("H.264 fixture writer did not become ready.")
+    }
     precondition(
       adaptor.append(buffer!, withPresentationTime: CMTime(value: Int64(i), timescale: 4)))
   }
@@ -77,6 +85,7 @@ try MainActor.assumeIsolated {
   let project = try Project(root)
   let assets = try Assets(root)
   try testEffects(assets)
+  try testPerformance(assets)
   try testInteraction(assets)
   let packed = try json(assets.read("scene.json"))
   precondition(Compatibility.analyze(packed, assets).status == .compatible)
@@ -273,6 +282,7 @@ try MainActor.assumeIsolated {
   controller.observeWake(on: wakeCenter)
   controller.project = try Project(url)
   controller.refresh()
+  testPause(controller, center: wakeCenter)
   defer { controller.stop() }
   for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
     let previous = controller.desktops[0]
@@ -330,9 +340,11 @@ try MainActor.assumeIsolated {
   precondition(controller.desktops.allSatisfy { $0.timer != nil && $0.window.ignoresMouseEvents })
   menu.performActionForItem(at: clicks)
   precondition(controller.desktops.allSatisfy { !$0.window.ignoresMouseEvents })
+  testWebPause(controller)
   controller.refresh()
   precondition(controller.desktops.allSatisfy { $0.window.ignoresMouseEvents })
   controller.stop()
   precondition(menu.item(at: clicks)?.isHidden == true && menu.item(at: motion)?.state == .off)
   print("Web input menu and reset checks passed")
+  try testSwitches(controller, scene: project, movie: url)
 }

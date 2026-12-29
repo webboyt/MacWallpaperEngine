@@ -235,21 +235,22 @@ final class RibbonGPU: Sendable {
 
   func encode(
     _ strip: [RibbonVertex], size: SIMD2<Float>, material: SIMD4<Float>,
-    sprite: MTLTexture?, output: MTLTexture
+    sprite: MTLTexture?, output: MTLTexture, vertexBuffer: MTLBuffer? = nil
   ) -> MTLCommandBuffer? {
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = output
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
     pass.colorAttachments[0].storeAction = .store
+    let length = strip.count * MemoryLayout<RibbonVertex>.stride
     guard !strip.isEmpty,
-      let buffer = strip.withUnsafeBytes({
-        gpu.device.makeBuffer(
-          bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
-      }),
+      let buffer = vertexBuffer
+        ?? gpu.device.makeBuffer(length: length, options: .storageModeShared),
+      buffer.length >= length,
       let command = gpu.queue.makeCommandBuffer(),
       let encoder = command.makeRenderCommandEncoder(descriptor: pass)
     else { return nil }
+    strip.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: length) }
     var size = size
     var material = material
     encoder.setRenderPipelineState(material.y > 0 ? additivePipeline : pipeline)
@@ -270,7 +271,7 @@ struct RibbonMaterial: @unchecked Sendable {
   init?(_ image: CGImage?) {
     guard let renderer = RibbonGPU.shared else { return nil }
     self.renderer = renderer
-    sprite = image.flatMap(renderer.gpu.upload)
+    sprite = image.flatMap { renderer.gpu.upload($0) }
   }
 }
 
@@ -279,6 +280,12 @@ final class RibbonSurface {
   private let layer = CAMetalLayer()
   private let material: RibbonMaterial
   private let params: SIMD4<Float>
+  // Only the serial worker writes this buffer. A new submission is gated
+  // on completion of the previous GPU command, including during pause.
+  private struct VertexStorage: @unchecked Sendable {
+    let buffer: MTLBuffer?
+  }
+  private let storage: VertexStorage
   private var ribbon: Ribbon
   private var busy = false
   private var stopped = false
@@ -290,6 +297,11 @@ final class RibbonSurface {
   ) {
     self.material = material
     ribbon = Ribbon(style, lifetime: lifetime)
+    // One in-flight command per surface; reuse only after its completion.
+    let vertices = ((style.capacity - 1) * style.subdivisions + 1) * 2
+    storage = VertexStorage(
+      buffer: material.renderer.gpu.device.makeBuffer(
+        length: vertices * MemoryLayout<RibbonVertex>.stride, options: .storageModeShared))
     params = SIMD4(style.gain, additive ? 1 : 0, style.bloom.x, style.bloom.y)
     layer.device = material.renderer.gpu.device
     layer.pixelFormat = .bgra8Unorm
@@ -308,16 +320,16 @@ final class RibbonSurface {
   func update(_ point: CGPoint?, time: Double) {
     guard !stopped else { return }
     let vertices = ribbon.update(point, time: time)
-    layer.isHidden = vertices.isEmpty
+    if layer.isHidden != vertices.isEmpty { layer.isHidden = vertices.isEmpty }
     guard !busy, !vertices.isEmpty else { return }
     busy = true
     let source = DrawableSource(layer)
     let size = SIMD2(Float(layer.bounds.width), Float(layer.bounds.height))
-    Self.worker.async { [weak self, material, params] in
+    Self.worker.async { [weak self, material, params, storage] in
       guard let drawable = source.next(),
         let command = material.renderer.encode(
           vertices, size: size, material: params,
-          sprite: material.sprite, output: drawable.texture)
+          sprite: material.sprite, output: drawable.texture, vertexBuffer: storage.buffer)
       else {
         DispatchQueue.main.async { [weak self] in self?.busy = false }
         return

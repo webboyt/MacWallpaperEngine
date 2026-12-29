@@ -4,6 +4,14 @@ import ServiceManagement
 import SwiftUI
 import WebKit
 
+// Keep large decodes serial without losing cancellation on the queue hop.
+private actor ProjectLoader {
+  func load(_ url: URL, overrides: JSON) throws -> Project {
+    try Task.checkCancellation()
+    return try autoreleasepool { try Project(url, overrides: overrides) }
+  }
+}
+
 private final class WallpaperBrowser: WKWebView, WKNavigationDelegate {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   var framing = Appearance.Framing()
@@ -38,6 +46,16 @@ final class Desktop {
   var looper: AVPlayerLooper?
   var timer: Timer?
   var web: WKWebView?
+  private var webPage: (file: URL, folder: URL)?
+  private var still: NSImageView?
+  private var snapshotTimeout: Task<Void, Never>?
+  private var navigation = 0
+  private var shareMotion = false
+  private(set) var paused = false
+  private var closed = false
+  private(set) var fps = 30
+  let displayID: CGDirectDisplayID
+  let maximumFPS: Int
   var moving: [(CALayer, CGPoint, CGPoint)] = []
   private var surfaces = [EffectSurface]()
   var trails = [CAEmitterLayer]()
@@ -48,21 +66,32 @@ final class Desktop {
   private var video: AVPlayerLayer?
   private var videoSize: NSKeyValueObservation?
   private(set) var appearance: Appearance
-  private var clockTimer: Timer?
+  private(set) var clockTimer: Timer?
   private let startTime = CACurrentMediaTime()
-  weak var audio: SceneAudio?
+  weak var audio: SceneAudio? {
+    didSet {
+      if oldValue !== audio && surfaces.contains(where: \.reactive) { scheduleFrames() }
+    }
+  }
   private var lastPointer: CGPoint?
   private var sendingMove = false
   private let frame: CGRect
+  private let visibleFrame: CGRect
+  private let backingScale: CGFloat
   private let normalLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
 
   init(
     _ screen: NSScreen, _ content: Project.Content, show: Bool = true, fitScene: Bool = false,
-    appearance: Appearance = .init()
+    appearance: Appearance = .init(), paused: Bool = false, fps: Int = 30
   ) {
     self.appearance = appearance
+    displayID = screen.displayID
+    maximumFPS = screen.maximumFramesPerSecond
+    self.fps = max(1, fps)
     let rect = screen.frame
     frame = rect
+    visibleFrame = screen.visibleFrame
+    backingScale = screen.backingScaleFactor
     window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
     window.setFrame(rect, display: false)
     window.level = normalLevel
@@ -89,7 +118,7 @@ final class Desktop {
         [weak self] _, _ in
         Task { @MainActor in self?.layoutVideo() }
       }
-      queue.play()
+      if !paused { queue.play() }
     case .web(let file, let folder, let properties):
       let config = WKWebViewConfiguration()
       config.websiteDataStore = .nonPersistent()
@@ -110,7 +139,8 @@ final class Desktop {
       browser.navigationDelegate = browser
       browser.autoresizingMask = [.width, .height]
       view.addSubview(browser)
-      browser.loadFileURL(file, allowingReadAccessTo: folder)
+      webPage = (file, folder)
+      if !paused { browser.loadFileURL(file, allowingReadAccessTo: folder) }
       web = browser
     case .scene(let scene):
       let canvas = CALayer()
@@ -158,24 +188,133 @@ final class Desktop {
         CATransaction.commit()
       }
       reframe?(framing)
-      if !overlays.clocks.isEmpty {
-        clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-          MainActor.assumeIsolated {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            for clock in self?.overlays.clocks ?? [] { clock.update(Date()) }
-            CATransaction.commit()
-          }
-        }
-      }
-      if !scripts.isEmpty { updatePointer(NSEvent.mouseLocation) }
-      if !moving.isEmpty || !surfaces.isEmpty || !trails.isEmpty || !scripts.isEmpty
-        || overlays.trailCount > 0
-      {
-        trackPointer()
+      if !paused {
+        startClocks()
+        if !scripts.isEmpty { updatePointer(NSEvent.mouseLocation) }
+        if needsFrames { scheduleFrames() }
       }
     }
+    if paused { setPlayback(paused: true, fps: fps) }
     if show { window.orderFrontRegardless() }
+  }
+
+  func matches(_ screen: NSScreen) -> Bool {
+    !closed && displayID == screen.displayID && frame == screen.frame
+      && maximumFPS == screen.maximumFramesPerSecond && backingScale == screen.backingScaleFactor
+      && (overlays.clocks.isEmpty || visibleFrame == screen.visibleFrame)
+  }
+
+  private func updateClocks() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    let now = Date()
+    for clock in overlays.clocks { clock.update(now) }
+    CATransaction.commit()
+  }
+
+  private func startClocks() {
+    guard !overlays.clocks.isEmpty else { return }
+    updateClocks()
+    let interval: TimeInterval = overlays.clocks.contains(where: \.showsSeconds) ? 1 : 60
+    let now = Date().timeIntervalSinceReferenceDate
+    let next = Date(
+      timeIntervalSinceReferenceDate: now - now.truncatingRemainder(dividingBy: interval) + interval
+    )
+    let timer = Timer(fire: next, interval: interval, repeats: true) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      MainActor.assumeIsolated { self.updateClocks() }
+    }
+    timer.tolerance = 0.05
+    RunLoop.main.add(timer, forMode: .default)
+    clockTimer = timer
+  }
+
+  // Suspending media alone leaves page scripts running. Unload the page
+  // behind a still image; never wait indefinitely for a busy web process.
+  private func unloadPage(_ revision: Int, image: NSImage?) {
+    guard paused, navigation == revision, !closed, let web else { return }
+    navigation += 1
+    snapshotTimeout?.cancel()
+    snapshotTimeout = nil
+    if let image, let view = window.contentView {
+      let still = NSImageView(frame: view.bounds)
+      still.imageScaling = .scaleAxesIndependently
+      still.image = image
+      view.addSubview(still)
+      self.still = still
+    }
+    web.isHidden = true
+    web.loadHTMLString("", baseURL: nil)
+  }
+
+  private func pausePage(_ web: WKWebView, revision: Int) {
+    web.setAllMediaPlaybackSuspended(true)
+    guard web.url != nil, !web.isLoading else {
+      unloadPage(revision, image: nil)
+      return
+    }
+    web.takeSnapshot(with: nil) { [weak self] image, _ in
+      self?.unloadPage(revision, image: image)
+    }
+    snapshotTimeout = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+      self?.unloadPage(revision, image: nil)
+    }
+  }
+
+  func setPlayback(paused next: Bool, fps rate: Int) {
+    guard !closed else { return }
+    let changed = fps != max(1, rate)
+    fps = max(1, rate)
+    guard next != paused else {
+      if changed && timer?.isValid == true { scheduleFrames() }
+      return
+    }
+    paused = next
+    if let root = sceneRoot {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      if next {
+        let time = root.convertTime(CACurrentMediaTime(), from: nil)
+        root.speed = 0
+        root.timeOffset = time
+      } else {
+        let time = root.timeOffset
+        root.speed = 1
+        root.timeOffset = 0
+        root.beginTime = 0
+        root.beginTime = root.convertTime(CACurrentMediaTime(), from: nil) - time
+      }
+      CATransaction.commit()
+    }
+    if next {
+      timer?.invalidate()
+      clockTimer?.invalidate()
+      player?.pause()
+    } else {
+      player?.play()
+      startClocks()
+      if needsFrames { scheduleFrames() }
+    }
+    if let web, let webPage {
+      navigation += 1
+      if next {
+        setWebInput(motion: shareMotion, clicks: false)
+        pausePage(web, revision: navigation)
+      } else {
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
+        still?.removeFromSuperview()
+        still = nil
+        web.isHidden = false
+        web.setAllMediaPlaybackSuspended(false)
+        web.loadFileURL(webPage.file, allowingReadAccessTo: webPage.folder)
+        setWebInput(motion: shareMotion, clicks: false)
+      }
+    }
   }
 
   private func layoutVideo() {
@@ -207,6 +346,7 @@ final class Desktop {
     }
     if previous.motion.effects != next.motion.effects {
       for surface in surfaces { surface.update(next.motion, from: previous.motion) }
+      if needsFrames && timer?.isValid != true { scheduleFrames() }
     }
     if previous.framing != next.framing {
       reframe?(next.framing)
@@ -224,13 +364,30 @@ final class Desktop {
     return CGPoint(x: (mouse.x - rect.minX) / rect.width, y: (mouse.y - rect.minY) / rect.height)
   }
 
-  private func trackPointer() {
-    timer = Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.updatePointer(NSEvent.mouseLocation) }
+  private var needsFrames: Bool {
+    !moving.isEmpty || !trails.isEmpty || !scripts.isEmpty || overlays.trailCount > 0
+      || surfaces.contains { $0.needsFrames(audio: audio != nil) }
+  }
+
+  private func scheduleFrames() {
+    guard !paused, !closed else { return }
+    timer?.invalidate()
+    let interval = 1 / Double(fps)
+    timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+      MainActor.assumeIsolated {
+        guard let self else {
+          timer.invalidate()
+          return
+        }
+        self.updatePointer(NSEvent.mouseLocation)
+        if self.web == nil && !self.needsFrames { timer.invalidate() }
+      }
     }
+    timer?.tolerance = interval * 0.05
   }
 
   func updatePointer(_ mouse: CGPoint) {
+    guard !paused, !closed else { return }
     let area = sceneRoot?.bounds ?? CGRect(origin: .zero, size: frame.size)
     var local =
       frame.contains(mouse) ? CGPoint(x: mouse.x - frame.minX, y: mouse.y - frame.minY) : nil
@@ -246,21 +403,25 @@ final class Desktop {
     }
     let point = local.flatMap { Self.normalized($0, in: area) }
     if let root = sceneRoot {
+      let time = root.convertTime(CACurrentMediaTime(), from: nil) - startTime
       let local = point.map { CGPoint(x: $0.x * area.width, y: $0.y * area.height) }
       if !scripts.isEmpty || overlays.trailCount > 0 {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let time = CACurrentMediaTime() - startTime
         for script in scripts { script.update(local, root: root, time: time) }
         for rope in overlays.ropes { rope.update(local, time: time) }
         for ribbon in overlays.ribbons { ribbon.update(local, time: time) }
         CATransaction.commit()
       }
       var levels = audio?.levels ?? SceneAudio.Levels()
-      let gain = Float(appearance.motion.sensitivity)
-      levels.overall = min(1, levels.overall * gain)
-      for i in 0..<16 { levels.bands[i] = min(1, levels.bands[i] * gain) }
-      for surface in surfaces { surface.draw(mouse: local, root: root, levels: levels) }
+      if audio != nil && appearance.motion.sensitivity != 1 {
+        let gain = Float(appearance.motion.sensitivity)
+        levels.overall = min(1, levels.overall * gain)
+        for i in 0..<16 { levels.bands[i] = min(1, levels.bands[i] * gain) }
+      }
+      for surface in surfaces {
+        surface.draw(mouse: local, root: root, levels: levels, time: Float(time))
+      }
     }
     guard point != lastPointer else { return }
     if let web {
@@ -287,27 +448,33 @@ final class Desktop {
     } else {
       let dx = (point?.x ?? 0.5) * 2 - 1
       let dy = (point?.y ?? 0.5) * 2 - 1
-      CATransaction.begin()
-      CATransaction.setAnimationDuration(0.1)
-      for (layer, center, depth) in moving {
-        layer.position = CGPoint(x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
-      }
-      CATransaction.commit()
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      for trail in trails {
-        if let point {
-          trail.emitterPosition = CGPoint(x: point.x * area.width, y: point.y * area.height)
+      if !moving.isEmpty {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.1)
+        for (layer, center, depth) in moving {
+          layer.position = CGPoint(x: center.x - dx * depth.x * 16, y: center.y - dy * depth.y * 16)
         }
-        trail.birthRate = point == nil ? 0 : 1
+        CATransaction.commit()
       }
-      CATransaction.commit()
+      if !trails.isEmpty {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for trail in trails {
+          if let point {
+            trail.emitterPosition = CGPoint(x: point.x * area.width, y: point.y * area.height)
+          }
+          trail.birthRate = point == nil ? 0 : 1
+        }
+        CATransaction.commit()
+      }
     }
     lastPointer = point
   }
 
   func setWebInput(motion: Bool, clicks: Bool) {
-    guard web != nil else { return }
+    guard web != nil, !closed else { return }
+    shareMotion = motion
+    let clicks = clicks && !paused
     timer?.invalidate()
     timer = nil
     lastPointer = nil
@@ -316,16 +483,21 @@ final class Desktop {
     window.level =
       clicks
       ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1) : normalLevel
-    if motion && !clicks { trackPointer() }
+    if motion && !clicks { scheduleFrames() }
   }
 
   func close() {
+    guard !closed else { return }
+    closed = true
+    snapshotTimeout?.cancel()
     timer?.invalidate()
     clockTimer?.invalidate()
+    moving.removeAll()
     overlays.clocks.removeAll()
     for ribbon in overlays.ribbons { ribbon.stop() }
     overlays.ribbons.removeAll()
     overlays.ropes.removeAll()
+    sceneRoot?.removeFromSuperlayer()
     sceneRoot = nil
     reframe = nil
     for surface in surfaces { surface.stop() }
@@ -336,7 +508,13 @@ final class Desktop {
     videoSize?.invalidate()
     player?.pause()
     looper?.disableLooping()
+    video?.player = nil
+    player?.removeAllItems()
     web?.stopLoading()
+    web?.removeFromSuperview()
+    web = nil
+    still?.removeFromSuperview()
+    still = nil
     window.close()
   }
 }
@@ -353,6 +531,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     title: "Customise Wallpaper…", action: #selector(customiseCurrent), keyEquivalent: "")
   private var appearanceWindow: NSWindow?
   private var pendingPreview: Task<Void, Never>?
+  private var performanceWindow: NSWindow?
+  private var powerMonitor: PowerMonitor?
+  private var coverageCheck: Task<Void, Never>?
+  private(set) var policy: PlaybackPolicy
+  private let pauseItem = NSMenuItem(
+    title: "Pause Wallpaper", action: #selector(togglePause), keyEquivalent: "")
+  private let pauseStatus = NSMenuItem()
   private let motionItem = NSMenuItem(
     title: "Share Pointer Movement with Web Wallpaper",
     action: #selector(toggleMotion), keyEquivalent: "")
@@ -361,6 +546,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action: #selector(toggleClicks), keyEquivalent: "")
   private var motion = false
   private var audio: SceneAudio?
+  private var audioEnabled = false {
+    didSet { audioItem.state = audioEnabled ? .on : .off }
+  }
   private let audioItem = NSMenuItem(
     title: "React to System Audio…", action: #selector(toggleAudio), keyEquivalent: "")
   private var clickTimeout: Task<Void, Never>?
@@ -374,7 +562,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   var desktops: [Desktop] = []
   var project: Project?
   var loading: Task<Void, Never>?
-  private let loader = DispatchQueue(label: "local.macwallpaperengine.load", qos: .userInitiated)
+  private let loader = ProjectLoader()
   let defaults: UserDefaults
   private let showDesktops: Bool
   let demo = Bundle.main.url(forResource: "Aurora", withExtension: "html")
@@ -382,6 +570,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   init(defaults: UserDefaults = .standard, showDesktops: Bool = true) {
     self.defaults = defaults
     self.showDesktops = showDesktops
+    policy = PlaybackPolicy(settings: PlaybackSettings.load(defaults))
     super.init()
     status.isVisible = !defaults.bool(forKey: "hideMenuBarIcon")
   }
@@ -411,7 +600,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
-    for item in [customiseItem, propertiesItem, fitItem, motionItem, clickItem, audioItem] {
+    for item in [
+      customiseItem, propertiesItem, fitItem, motionItem, clickItem, audioItem, pauseStatus,
+      pauseItem,
+    ] {
       item.target = self
       item.isHidden = true
       menu.addItem(item)
@@ -422,6 +614,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       "Temporarily place the wallpaper over desktop icons. Other apps stay above it."
     action("Stop Wallpaper", #selector(stop))
     menu.addItem(.separator())
+    action("Performance…", #selector(showPerformance))
     loginItem.target = self
     menu.addItem(loginItem)
     visibilityItem.target = self
@@ -434,6 +627,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     configureMenu()
     observeWake(on: NSWorkspace.shared.notificationCenter)
+    observePerformance()
     if let arg = CommandLine.arguments.dropFirst().first, !arg.hasPrefix("-") {
       if arg.allSatisfy(\.isNumber) {
         let paths = Workshop.roots.map { $0.appendingPathComponent(arg) }
@@ -516,28 +710,39 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     defaults.set(!status.isVisible, forKey: "hideMenuBarIcon")
   }
 
-  private func stopAudio() {
+  private func stopAudio(preserveOptIn: Bool = false) {
     audio?.stop()
     audio = nil
-    audioItem.state = .off
+    if !preserveOptIn { audioEnabled = false }
     for desktop in desktops { desktop.audio = nil }
   }
 
   @objc private func toggleAudio() {
-    if audio != nil {
+    if audioEnabled {
       stopAudio()
       return
     }
+    guard let sourceURL = project?.source else { return }
     let alert = NSAlert()
     alert.messageText = "React to system audio?"
     alert.informativeText =
       "macOS may request Screen & System Audio Recording access. Only audio levels are used, locally, until you switch or stop the wallpaper. No microphone or screen frames are read."
     alert.addButton(withTitle: "Enable")
     alert.addButton(withTitle: "Cancel")
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    guard alert.runModal() == .alertFirstButtonReturn, project?.source == sourceURL else { return }
+    audioEnabled = true
+    syncAudio()
+  }
+
+  private func syncAudio() {
+    guard audioEnabled else { return }
+    guard desktops.contains(where: { !$0.paused }) else {
+      stopAudio(preserveOptIn: true)
+      return
+    }
+    guard audio == nil else { return }
     let source = SceneAudio()
     audio = source
-    audioItem.state = .on
     for desktop in desktops { desktop.audio = source }
     source.failed = { [weak self, weak source] error in
       guard let self, let source, self.audio === source else { return }
@@ -549,7 +754,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  func applicationWillTerminate(_ notification: Notification) { stopAudio() }
+  func applicationWillTerminate(_ notification: Notification) {
+    DistributedNotificationCenter.default().removeObserver(self)
+    NotificationCenter.default.removeObserver(self)
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
+    powerMonitor = nil
+    coverageCheck?.cancel()
+    loading?.cancel()
+    pendingPreview?.cancel()
+    clickTimeout?.cancel()
+    NSObject.cancelPreviousPerformRequests(withTarget: self)
+    stopAudio()
+    for desktop in desktops { desktop.close() }
+    desktops.removeAll()
+  }
 
   @objc private func toggleMotion() {
     motion.toggle()
@@ -572,7 +790,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   private func updateWebInput() {
     let clicks = clickTimeout != nil
-    motionItem.isHidden = desktops.first?.web == nil
+    motionItem.isHidden = desktops.first?.web == nil || desktops.allSatisfy(\.paused)
     clickItem.isHidden = motionItem.isHidden
     motionItem.state = motion ? .on : .off
     clickItem.title = clicks ? "Disable Web Clicks" : "Enable Web Clicks for 30 Seconds"
@@ -637,6 +855,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     closeAppearance()
     stopAudio()
     motion = false
+    policy.manual = false
     loading?.cancel()
     project = nil
     library.active = nil
@@ -701,6 +920,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard let project, project.source == source, appearance.valid else { return }
     appearance.save(source, in: defaults)
     pendingPreview?.cancel()
+    pendingPreview = nil
     if case .scene = project.content, let current = desktops.first?.appearance,
       appearance.motion.requiresRebuild(from: current.motion)
         || current.framing.layout != appearance.framing.layout
@@ -731,11 +951,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let saved = edits ?? defaults.dictionary(forKey: key) ?? [:]
     loading = Task {
       do {
-        let next: Project = try await withCheckedThrowingContinuation { result in
-          loader.async {
-            result.resume(with: Result { try Project(url, overrides: saved) })
-          }
-        }
+        let next = try await loader.load(url, overrides: saved)
         try Task.checkCancellation()
         if case .video(let file) = next.content {
           let asset = AVURLAsset(url: file)
@@ -747,6 +963,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let reopen = edits != nil && appearanceWindow?.isVisible == true && project?.source == url
         closeAppearance()
         motion = false
+        if edits == nil { policy.manual = false }
         stopAudio()
         project = next
         if edits != nil {
@@ -774,12 +991,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
   func observeWake(on center: NotificationCenter) {
+    for name in [
+      NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+      NSWorkspace.sessionDidResignActiveNotification,
+      NSWorkspace.sessionDidBecomeActiveNotification,
+    ] {
+      center.addObserver(self, selector: #selector(sessionChanged(_:)), name: name, object: nil)
+    }
     for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
       center.addObserver(self, selector: #selector(didWake(_:)), name: name, object: nil)
     }
   }
 
   @objc private func didWake(_ notification: Notification) {
+    if notification.name == NSWorkspace.didWakeNotification { policy.sleeping = false }
+    if notification.name == NSWorkspace.screensDidWakeNotification { policy.displaysAsleep = false }
+    if powerMonitor != nil { policy.power = .current }
     guard project != nil else { return }
     // System and display wake can arrive together while displays are reconnecting.
     NSObject.cancelPreviousPerformRequests(
@@ -787,14 +1014,165 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     perform(#selector(refresh), with: nil, afterDelay: 0.75)
   }
 
-  @objc func refresh() {
+  private static let lock = Notification.Name("com.apple.screenIsLocked")
+  private static let unlock = Notification.Name("com.apple.screenIsUnlocked")
+
+  private func observePerformance() {
+    powerMonitor = PowerMonitor()
+    policy.power = .current
+    for name in [Self.lock, Self.unlock] {
+      DistributedNotificationCenter.default().addObserver(
+        self, selector: #selector(sessionChanged(_:)),
+        name: name, object: nil, suspensionBehavior: .deliverImmediately)
+    }
+    for name in [PowerMonitor.changed, .NSProcessInfoPowerStateDidChange] {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(powerChanged(_:)), name: name, object: nil)
+    }
+    for name in [
+      NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification,
+      NSWorkspace.didTerminateApplicationNotification,
+    ] {
+      NSWorkspace.shared.notificationCenter.addObserver(
+        self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(occlusionChanged(_:)),
+      name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+  }
+
+  @objc func sessionChanged(_ notification: Notification) {
+    switch notification.name {
+    case NSWorkspace.willSleepNotification: policy.sleeping = true
+    case NSWorkspace.screensDidSleepNotification: policy.displaysAsleep = true
+    case NSWorkspace.sessionDidResignActiveNotification: policy.inactive = true
+    case NSWorkspace.sessionDidBecomeActiveNotification: policy.inactive = false
+    case Self.lock: policy.locked = true
+    case Self.unlock: policy.locked = false
+    default: return
+    }
+    applyPlayback()
+    checkCoverage()
+  }
+
+  @objc nonisolated private func powerChanged(_ notification: Notification) {
+    Task { @MainActor [weak self] in self?.updatePower(.current) }
+  }
+  @objc private func workspaceChanged(_ notification: Notification) { checkCoverage() }
+
+  func updatePower(_ power: PowerState) {
+    guard policy.power != power else { return }
+    policy.power = power
+    applyPlayback()
+    checkCoverage()
+  }
+
+  @objc private func occlusionChanged(_ notification: Notification) {
+    if let window = notification.object as? NSWindow,
+      desktops.contains(where: { $0.window === window })
+    {
+      checkCoverage()
+    }
+  }
+
+  private func checkCoverage() {
+    coverageCheck?.cancel()
+    guard showDesktops, policy.settings.pauseFullscreen, policy.globalPause == nil,
+      !desktops.isEmpty
+    else { return }
+    // Coalesce Space transitions and window notifications; never poll at frame rate.
+    coverageCheck = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+      let windows = await Task.detached(priority: .utility) { PlaybackPolicy.fullscreenBounds() }
+        .value
+      guard !Task.isCancelled, let self else { return }
+      var screens = [CGDirectDisplayID: CGRect]()
+      for desktop in desktops { screens[desktop.displayID] = CGDisplayBounds(desktop.displayID) }
+      updateCoverage(PlaybackPolicy.coveredDisplays(screens, windows: windows))
+    }
+  }
+
+  func updateCoverage(_ covered: Set<CGDirectDisplayID>) {
+    guard policy.covered != covered else { return }
+    policy.covered = covered
+    applyPlayback()
+  }
+
+  func updateSettings(_ settings: PlaybackSettings) {
+    policy.settings = settings
+    settings.save(defaults)
+    if !settings.pauseFullscreen { policy.covered.removeAll() }
+    applyPlayback()
+    checkCoverage()
+  }
+
+  @objc private func showPerformance() {
+    if performanceWindow == nil {
+      let editor = PerformanceEditor(
+        policy.settings,
+        apply: { [weak self] in self?.updateSettings($0) },
+        done: { [weak self] in self?.performanceWindow?.close() })
+      let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
+      window.title = "Performance"
+      window.styleMask = [.titled, .closable, .miniaturizable]
+      window.isReleasedWhenClosed = false
+      window.center()
+      performanceWindow = window
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    performanceWindow?.deminiaturize(nil)
+    performanceWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  @objc private func togglePause() {
+    guard project != nil else { return }
+    policy.manual.toggle()
+    applyPlayback()
+    checkCoverage()
+  }
+
+  private func applyPlayback() {
+    var inputChanged = false
+    for desktop in desktops {
+      let paused = policy.paused(desktop.displayID)
+      if desktop.paused != paused { inputChanged = true }
+      let fps = policy.settings.fps(on: policy.power, maximum: desktop.maximumFPS)
+      desktop.setPlayback(paused: paused, fps: fps)
+    }
+    if inputChanged {
+      clickTimeout?.cancel()
+      clickTimeout = nil
+      updateWebInput()
+    }
+    syncAudio()
+    pauseItem.isHidden = project == nil
+    pauseItem.title = policy.manual ? "Resume Wallpaper" : "Pause Wallpaper"
+    pauseStatus.isHidden = !desktops.contains(where: \.paused)
+    pauseStatus.title =
+      policy.globalPause.map { "Paused · \($0)" } ?? "Paused on full-screen displays"
+  }
+
+  @objc func refresh() { rebuild(reuseDisplays: false) }
+
+  private func rebuild(reuseDisplays: Bool) {
+    let canReuse = reuseDisplays && pendingPreview == nil
     pendingPreview?.cancel()
     pendingPreview = nil
     clickTimeout?.cancel()
     clickTimeout = nil
-    NSObject.cancelPreviousPerformRequests(
-      withTarget: self, selector: #selector(refresh), object: nil)
-    for desktop in desktops { desktop.close() }
+    if !canReuse {
+      NSObject.cancelPreviousPerformRequests(
+        withTarget: self, selector: #selector(refresh), object: nil)
+    }
+    let screens = NSScreen.screens
+    var retained: [Desktop] = []
+    for desktop in desktops {
+      if canReuse && project != nil && screens.contains(where: desktop.matches) {
+        retained.append(desktop)
+      } else {
+        desktop.close()
+      }
+    }
     desktops.removeAll()
     let fit = defaults.bool(forKey: "fitEntireScene")
     fitItem.state = fit ? .on : .off
@@ -802,8 +1180,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     customiseItem.isHidden = project == nil
     if let project {
       let appearance = Appearance.load(project.source, from: defaults)
-      desktops = NSScreen.screens.map {
-        Desktop($0, project.content, show: showDesktops, fitScene: fit, appearance: appearance)
+      desktops = screens.map { screen in
+        if let existing = retained.first(where: { $0.matches(screen) }) { return existing }
+        return Desktop(
+          screen, project.content, show: showDesktops, fitScene: fit, appearance: appearance,
+          paused: policy.paused(screen.displayID),
+          fps: policy.settings.fps(on: policy.power, maximum: screen.maximumFramesPerSecond))
       }
       fitItem.isHidden = appearance.framing.layout != .automatic
     }
@@ -816,6 +1198,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
       fitItem.isHidden = true
     }
     updateWebInput()
+    applyPlayback()
+    checkCoverage()
   }
-  func applicationDidChangeScreenParameters(_ notification: Notification) { refresh() }
+  func applicationDidChangeScreenParameters(_ notification: Notification) {
+    rebuild(reuseDisplays: true)
+  }
 }

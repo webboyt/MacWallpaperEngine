@@ -7,6 +7,10 @@ import Metal
 private struct Reader {
   let data: Data
   var offset = 0
+  mutating func skip(_ n: Int) throws {
+    guard n <= data.count - offset else { throw Failure("Truncated texture.") }
+    offset += n
+  }
   mutating func take(_ n: Int) throws -> Data {
     guard n <= data.count - offset else { throw Failure("Truncated texture.") }
     defer { offset += n }
@@ -152,6 +156,7 @@ struct Texture {
     }
     var budget = 512 << 20
     for _ in 0..<count {
+      try Task.checkCancellation()
       let levels = try r.int()
       guard (1...32).contains(levels) else { throw Failure("Invalid mip count.") }
       for level in 0..<levels {
@@ -160,11 +165,14 @@ struct Texture {
         let compressed = tag == "TEXB0001" ? 0 : try r.int()
         let size = tag == "TEXB0001" ? 0 : try r.int()
         let length = try r.int()
-        var pixels = try r.take(length)
-        if level > 0 { continue }
+        if level > 0 {
+          try r.skip(length)
+          continue
+        }
         guard (1...16384).contains(w), (1...16384).contains(h), w * h * 4 <= budget,
           size <= budget, length > 0
         else { throw Failure("Invalid or oversized texture.") }
+        var pixels = try r.take(length)
         budget -= w * h * 4
         if compressed == 1 {
           guard size > 0 else { throw Failure("Empty compressed texture.") }
@@ -263,11 +271,13 @@ struct Scene {
     let projection = general?["orthogonalprojection"] as? JSON
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
+    let uploads = EffectTextures()
     var effectBudget = 256 << 20
     var groupCount = 0
     var clockCount = 0
     var scriptBudget = 128
     for (index, object) in (scene["objects"] as? [JSON] ?? []).enumerated() {
+      try Task.checkCancellation()
       var scripts = [String: SceneScript]()
       if object["image"] is String {
         for key in SceneScript.keys where scriptBudget > 0 {
@@ -302,14 +312,14 @@ struct Scene {
         let base = try Self.baseTexture(model, assets)
         let name = base.name
         if cache[name] == nil {
-          cache[name] = try Texture(assets.read("materials/\(name).tex"))
+          cache[name] = try autoreleasepool { try Texture(assets.read("materials/\(name).tex")) }
         }
         let texture = cache[name]!
         let effects =
           texture.duration == 0
           ? EffectStack(
             object, image: texture.images[0], assets: assets, budget: effectBudget,
-            general: general, puppet: base.puppet, layer: index)
+            general: general, puppet: base.puppet, layer: index, textures: uploads)
           : nil
         effectBudget -= effects?.bytes ?? 0
         items.append(Item(texture: texture, object: object, effects: effects, scripts: scripts))
@@ -319,6 +329,7 @@ struct Scene {
       }
     }
     let base = items.first?.texture.images.first
+    try Task.checkCancellation()
     guard base != nil || !particles.isEmpty || !lights.isEmpty || !clocks.isEmpty else {
       throw Failure("Cannot render scene. \(reason)")
     }

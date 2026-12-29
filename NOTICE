@@ -62,6 +62,9 @@ cursor wave simulation. It revised timed iris motion, foliage sway, water
 normal sampling, bloom tint and opt-in frequency-band pulse response.
 On 2026-12-29 the port added per-wallpaper colour, position and scene effect
 adjustments, a live customisation window, local presets and JSON exchange.
+On 2026-12-29 the port added performance profiles, power-aware frame limits
+and manual and automatic pausing. It reduced texture memory and idle rendering
+and revised playback resource cleanup, display changes and cancellation.
 
 You may copy, redistribute and modify this work under the GNU General Public
 License version 3 only, as published by the Free Software Foundation.

@@ -87,6 +87,8 @@ final class RippleField: @unchecked Sendable {
   private let options: SIMD4<Float>
   private var previous: SIMD2<Float>?
   private var lastTime: Float?
+  private var stepsLeft = 0
+  var activeTexture: MTLTexture? { stepsLeft == 0 ? nil : texture }
 
   init?(gpu: EffectGPU, aspect: Float, mask: MTLTexture?, options: SIMD4<Float>) {
     guard let kernels = gpu.ripples else { return nil }
@@ -106,14 +108,49 @@ final class RippleField: @unchecked Sendable {
     impulses = b
   }
 
-  func advance(_ command: MTLCommandBuffer, time: Float, cursor: SIMD2<Float>?) -> Bool {
-    let dt = time - (lastTime ?? time)
-    let reset = lastTime == nil || dt < 0 || dt > 0.2
+  func advance(
+    _ command: MTLCommandBuffer, time: Float, cursor: SIMD2<Float>?,
+    idleSample: Float? = nil
+  ) -> Bool {
+    let prior = idleSample ?? lastTime
+    let dt = time - (prior ?? time)
+    let reset = prior == nil || !dt.isFinite || dt < 0 || dt > 0.2
     let end = cursor ?? .zero
     let start = reset || cursor == nil ? end : previous ?? end
-    var stroke = SIMD4(start.x, start.y, end.x, end.y)
-    let seconds = reset ? 0 : min(0.05, dt)
-    var apply = SIMD4(options.x, seconds, 0, reset ? 1 : 0)
+    // Each UNorm propagation step reduces the maximum by at least 1/255.
+    // Once the grid is clear, neither pass nor the full-screen sample is needed.
+    let clear = reset || stepsLeft == 0
+    let moving = start != end && dt > 0
+    if clear && !moving {
+      stepsLeft = 0
+      previous = cursor
+      lastTime = time
+      return true
+    }
+    // Keep the grid stable without dropping elapsed time at 15 FPS. Split
+    // longer intervals into at most four steps and render the layer once.
+    let count = min(4, max(1, Int(ceil(dt / 0.05))))
+    var from = start
+    for i in 1...count {
+      let to = i == count ? end : start + (end - start) * (Float(i) / Float(count))
+      guard
+        encodeStep(
+          command, stroke: SIMD4(from.x, from.y, to.x, to.y),
+          seconds: dt / Float(count), clear: i == 1 && clear)
+      else { return false }
+      from = to
+    }
+    stepsLeft = moving ? 256 : max(0, stepsLeft - count)
+    lastTime = time
+    previous = cursor
+    return true
+  }
+
+  private func encodeStep(
+    _ command: MTLCommandBuffer, stroke: SIMD4<Float>, seconds: Float, clear: Bool
+  ) -> Bool {
+    var stroke = stroke
+    var apply = SIMD4(options.x, seconds, 0, clear ? 1 : 0)
     var move = SIMD4(
       100 * seconds * options.y, max(1.001, 75 * seconds * options.z) / 255, options.w, 0)
     let grid = MTLSize(width: texture.width, height: texture.height, depth: 1)
@@ -134,8 +171,6 @@ final class RippleField: @unchecked Sendable {
     step.setBytes(&move, length: 16, index: 0)
     step.dispatchThreads(grid, threadsPerThreadgroup: group)
     step.endEncoding()
-    lastTime = time
-    previous = cursor
     return true
   }
 }

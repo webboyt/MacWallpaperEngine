@@ -60,6 +60,7 @@ final class SceneAudio: NSObject, SCStreamOutput, SCStreamDelegate {
 
   @MainActor
   func start() async throws {
+    guard !closed else { return }
     let content = try await SCShareableContent.excludingDesktopWindows(
       true, onScreenWindowsOnly: true)
     guard !closed else { return }

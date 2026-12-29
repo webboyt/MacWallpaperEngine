@@ -219,6 +219,12 @@ private func testOverlays(_ assets: Assets) throws {
   precondition(report.status == .partial && report.missing.isEmpty && scene.skipped == 0)
   let desktop = Desktop(NSScreen.main!, .scene(scene), show: false)
   defer { desktop.close() }
+  let timer = desktop.clockTimer
+  precondition(timer?.timeInterval == 1)
+  desktop.setPlayback(paused: true, fps: 30)
+  precondition(timer?.isValid == false && desktop.timer?.isValid == false)
+  desktop.setPlayback(paused: false, fps: 30)
+  precondition(desktop.clockTimer?.isValid == true && desktop.timer?.isValid == true)
   precondition(
     desktop.overlays.clocks.count == 1 && desktop.overlays.ribbons.count == 1
       && desktop.trails.isEmpty)

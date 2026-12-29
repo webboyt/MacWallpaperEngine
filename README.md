@@ -20,6 +20,25 @@ Use **Open Wallpaper…** to switch, **Stop Wallpaper** to clear the selection, 
 
 Choose **Launch at Login** in the menu bar to start the app and restore your wallpaper when you sign in. Approve it in System Settings if prompted. A checkmark means it’s enabled. Choose it again to turn it off. With no wallpaper selected, the app starts quietly in the menu bar.
 
+### Performance and pause
+
+Open **Performance…** in the menu bar or library gear menu. Changes apply to all wallpapers and save automatically on this Mac. They leave the wallpaper’s colours, layout and effect settings alone.
+
+| Profile | Plugged in | On battery |
+| --- | --- | --- |
+| Balanced (default) | 30 FPS | 30 FPS |
+| Battery Saver | 24 FPS | 15 FPS |
+| High Quality | Display refresh rate | 60 FPS |
+| Custom | 15, 24, 30, 60 or display rate | Same choices, set independently |
+
+These are targets for Metal scene updates, SceneScript and pointer sampling, capped at each display’s maximum refresh rate. Movies, web pages and Core Animation (including sprites and particle emitters) have their own timing. All three presets limit updates to 15 FPS in macOS Low Power Mode. You can disable that limit or enable **Pause on battery**.
+
+Use **Pause Wallpaper** and **Resume Wallpaper** for a manual pause. Sleep, screen lock and switching away from your login session also pause playback. Playback resumes when all pause conditions clear. A manual pause survives wake and clears when you stop, choose a wallpaper or quit.
+
+By default, a full-screen window pauses only the display it covers. The app checks window bounds, level, opacity and process ID after window or Space changes. It captures no screen images for this check. Detection is approximate: some games or transparent windows may behave differently. Turn off full-screen pausing in **Performance…** if needed.
+
+Pausing ends temporary web clicks. Web wallpapers unload and show a still image when available, then reload on resume. Unsaved page state can be lost. Opted-in system audio capture stops while all displays are paused and resumes with playback for the same wallpaper.
+
 ## Download from Steam Workshop
 
 You need a Steam account that owns Wallpaper Engine. You can download individual items without CrossOver or a Windows Wallpaper Engine installation.
@@ -82,7 +101,7 @@ For a trusted web wallpaper, open the menu bar or library gear menu:
 
 **2D puppet animation:** The app can play one visible animation layer on a single skinned mesh with up to 128 bones. It supports a subset of MDLV 13–23 files with 52- or 80-byte vertices. Newer animation sections require the selected clip to be first. Unsupported rigs fall back to the image. Physics, inverse kinematics, clipping groups, multiple blended clips and additional effects on skinned layers are unavailable.
 
-The library marks approximations **Partial**. The renderer combines up to eight recognized effects per layer, uses one mask or flow map per effect, and skips effects with unreadable masks. It targets 30 frames per second and limits each output surface to 2,560 pixels on its longest side. Effects on animated sprites, custom shaders, 3D geometry, embedded video textures, general text rendering and commercial shared assets remain unsupported. Scenes can still look static or incomplete. The menu counts skipped objects, not individual effects. Projects with no drawable layers return an error.
+The library marks approximations **Partial**. The renderer combines up to eight recognized effects per layer, uses one mask or flow map per effect, and skips effects with unreadable masks. It defaults to 30 frames per second and limits each output surface to 2,560 pixels on its longest side. Effects on animated sprites, custom shaders, 3D geometry, embedded video textures, general text rendering and commercial shared assets remain unsupported. Scenes can still look static or incomplete. The menu counts skipped objects, not individual effects. Projects with no drawable layers return an error.
 
 ## Build and test
 

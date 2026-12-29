@@ -15,7 +15,8 @@ func testEffects(_ assets: Assets) throws {
   func render(
     _ stack: EffectStack, _ t: Float, _ age: Float = 2, level: Float = 0,
     cursor: SIMD2<Float> = SIMD2(repeating: 0.5), history: [SIMD4<Float>] = [],
-    touchX: Float = 0.5, field: RippleField? = nil, bands: SIMD16<Float>? = nil
+    touchX: Float = 0.5, field: RippleField? = nil, bands: SIMD16<Float>? = nil,
+    idleSample: Float? = nil
   ) throws -> Data {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
       pixelFormat: .bgra8Unorm,
@@ -25,7 +26,7 @@ func testEffects(_ assets: Assets) throws {
     let target = stack.gpu.device.makeTexture(descriptor: desc)!
     let command = stack.encode(
       to: target, time: t, touch: SIMD4(touchX, 0.5, age, 0), level: level, cursor: cursor,
-      history: history, field: field, bands: bands)!
+      history: history, field: field, bands: bands, idleSample: idleSample)!
     command.commit()
     command.waitUntilCompleted()
     if let error = command.error { throw error }
@@ -131,6 +132,20 @@ func testEffects(_ assets: Assets) throws {
     "passes": [["textures": [NSNull(), "masks/test", "masks/test"]]],
   ]
   let mappedStack = EffectStack(["effects": [mapped]], image: source, assets: assets)!
+  let textures = EffectTextures()
+  let gpu = mappedStack.gpu
+  let red = textures.map(
+    "materials/masks/test.tex", assets: assets, gpu: gpu, redOnly: true, limit: 1024, budget: 1024)!
+  let cached = textures.map(
+    "materials/masks/test.tex", assets: assets, gpu: gpu, redOnly: true, limit: 1024, budget: 1024)!
+  let colour = textures.map(
+    "materials/masks/test.tex", assets: assets, gpu: gpu, redOnly: false, limit: 1024, budget: 1024)!
+  precondition(red.texture === cached.texture && red.texture.pixelFormat == .r8Unorm)
+  precondition(colour.texture !== red.texture && colour.texture.pixelFormat == .rgba8Unorm)
+  precondition(
+    textures.map(
+      "materials/masks/test.tex", assets: assets, gpu: gpu, redOnly: true, limit: 1024, budget: 0)
+      == nil)
   let normalA = try render(mappedStack, 0)
   let normalB = try render(mappedStack, 0.38)
   precondition(normalA != normalB && normalA.prefix(32) == normalB.prefix(32))
@@ -225,12 +240,39 @@ func testEffects(_ assets: Assets) throws {
   _ = try RippleKernels(force.gpu.device)
   let field = force.makeField()!
   let still = try render(force, 0, cursor: SIMD2(0.05, 0.5), field: field)
+  precondition(field.activeTexture == nil)
   let disturbed = try render(force, 0.03, cursor: SIMD2(0.4, 0.5), field: field)
+  precondition(field.activeTexture != nil)
   let traveling = try render(force, 0.06, cursor: SIMD2(0.4, 0.5), field: field)
   let separate = try render(force, 0.06, cursor: SIMD2(0.4, 0.5), field: force.makeField()!)
   let reset = try render(force, 1, cursor: SIMD2(0.4, 0.5), field: field)
+  precondition(field.activeTexture == nil)
   precondition(still == rest && disturbed != rest && traveling != disturbed)
   precondition(separate == rest && reset == rest)
+  let settledField = force.makeField()!
+  _ = try render(force, 0, cursor: SIMD2(0.05, 0.5), field: settledField)
+  _ = try render(force, 0.03, cursor: SIMD2(0.4, 0.5), field: settledField)
+  for step in 1...256 {
+    let command = gpu.queue.makeCommandBuffer()!
+    precondition(
+      settledField.advance(command, time: 0.03 + Float(step) / 30, cursor: SIMD2(0.4, 0.5)))
+    command.commit()
+    command.waitUntilCompleted()
+    if let error = command.error { throw error }
+  }
+  precondition(settledField.activeTexture == nil)
+  let afterIdle = try render(
+    force, 60.03, cursor: SIMD2(0.05, 0.5), field: settledField, idleSample: 60)
+  precondition(afterIdle != rest && settledField.activeTexture != nil)
+  let slow = force.makeField()!
+  let balanced = force.makeField()!
+  for grid in [slow, balanced] {
+    _ = try render(force, 0, cursor: SIMD2(0.0625, 0.5), field: grid)
+  }
+  _ = try render(force, 1 / 30, cursor: SIMD2(0.1875, 0.5), field: balanced)
+  let normalWave = try render(force, 2 / 30, cursor: SIMD2(0.3125, 0.5), field: balanced)
+  let slowWave = try render(force, 1 / 15, cursor: SIMD2(0.3125, 0.5), field: slow)
+  precondition(slowWave == normalWave && slowWave != rest)
   for y in 0..<64 {
     let dry = (y * 256 + 160)..<((y + 1) * 256)
     precondition(disturbed[dry] == rest[dry] && traveling[dry] == rest[dry])
