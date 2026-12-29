@@ -240,6 +240,7 @@ struct LibraryView: View {
   let settingsMenu: NSMenu
   let apply: (URL) -> Void
   let stop: () -> Void
+  var customise: (URL) -> Void = { _ in }
   @State private var query = ""
   @State private var filter = "All"
   @State private var compatibility: Compatibility.Status?
@@ -357,6 +358,7 @@ struct LibraryView: View {
     .onTapGesture { selection = item.id }
     .contextMenu {
       Button("Set Wallpaper") { apply(item.url) }
+      Button(library.active == item.id ? "Customise…" : "Play & Customise…") { customise(item.url) }
       Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
     }
   }
@@ -407,6 +409,15 @@ struct LibraryView: View {
         .lineLimit(1).font(.headline)
         Spacer()
         if library.active != nil { Button("Stop Wallpaper", action: stop) }
+        if let item = selected ?? library.items.first(where: { $0.id == library.active }) {
+          Button {
+            customise(item.url)
+          } label: {
+            Label(
+              library.active == item.id ? "Customise…" : "Play & Customise…",
+              systemImage: "slider.horizontal.3")
+          }
+        }
         Button("Set Wallpaper") { if let selected { apply(selected.url) } }
           .buttonStyle(.borderedProminent).disabled(selected == nil)
       }.padding(18)

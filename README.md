@@ -43,6 +43,20 @@ Click the status under a wallpaper for details, or use **Any status** to filter 
 
 **Wallpaper Settings…** appears in the menu bar and library gear menu while a scene or web project with supported controls is playing. Change switches, sliders, menus, colours or text and choose **Apply**. The app reloads the wallpaper and saves changes locally by project path after a successful load. **Reset to Defaults** reloads the original settings. Reloading turns off optional web input and system audio. Project files stay unchanged. Web wallpapers receive these values, so avoid entering sensitive information. File and directory pickers, conditional control layouts and some effect settings are unsupported.
 
+### Customise a wallpaper
+
+Select a trusted wallpaper in the library and click **Play & Customise…**. This starts playback, including scripts in web projects. For a running wallpaper choose **Customise…** in the library or **Customise Wallpaper…** in the app menu. Watch the desktop while you move a slider or type a value. Changes save automatically for that wallpaper on this Mac.
+
+- **Colour** adjusts hue, saturation, brightness, contrast, gamma, warmth, grayscale and tint across the whole wallpaper. **Copy Colours To…** replaces only the colour settings of the library items you select, without starting them.
+- **Position** adjusts zoom, offsets and flips. Scenes and movies also offer Fill, Fit, Stretch and Centre. Default follows **Fit Entire Scene** for scenes and fills the display for movies. Web pages use the display as their viewport; a page’s own styles can interfere with transforms.
+- **Effects** appears for scenes. Expand a supported effect to adjust it, or turn it off. Depending on the scene, you can change bloom, water movement, cursor trails, particles, parallax and audio sensitivity. Multipliers start at 1×. Effects hidden by creator settings or skipped by the renderer have no controls. Some changes, such as particle size or scene layout, restart scene animation. Audio capture stays opt-in.
+
+The reset arrow restores one value. **Revert** restores the adjustments from when the window opened. **Reset All** removes the app’s adjustments for this wallpaper. Use **Creator Settings…** separately for controls supplied by the author.
+
+**Presets** saves named adjustments locally. **Export Current…** writes a JSON file; **Import & Apply…** applies one immediately. Use **Save As…** to keep the imported preset in the menu. Presets exclude project files, creator settings and permissions. Individual effects match by layer, effect position and type, so they may differ between scenes.
+
+### Playback support
+
 For a trusted web wallpaper, open the menu bar or library gear menu:
 
 - **Share Pointer Movement with Web Wallpaper** forwards pointer positions on each display, even over other apps. This is off by default and resets when you stop or switch wallpapers. Pages can send data over the network. Synthetic mouse and pointer events may not trigger every interaction.
@@ -54,7 +68,7 @@ For a trusted web wallpaper, open the menu bar or library gear menu:
 | Web | Local HTML, CSS and JavaScript in WebKit. Supplies saved or default `applyUserProperties` values on load. Optional mouse movement and clicks. No audio spectrum or media integration. |
 | Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation, approximate mouse parallax and selected Metal effects. Supports raw RGBA, R8/RG88 masks, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
 
-**Scene framing:** Scenes fill each display by default, cropping the edges when the aspect ratios differ. Choose **Fit Entire Scene** in the menu bar or library gear menu to show the whole composition without stretching. This preference applies to all scenes. Empty space appears as black bars.
+**Scene framing:** Scenes fill each display by default, cropping the edges when the aspect ratios differ. Choose **Fit Entire Scene** in the menu bar or library gear menu to show the whole composition without stretching. This preference applies to scenes using the Default layout. Empty space appears as black bars.
 
 **Animated scenes:** On static image layers, Metal approximates recognized water ripples, waves, flow, foliage sway, swing, breathing, flame flicker, shake, distortion, spin, scrolling and texture transforms. A water ripple pass can use its packaged normal map. Move the pointer over water to create ripples. A separate cursor ripple effect can simulate wakes that spread, reflect off masked boundaries and decay on each display. Masked iris effects use the scene’s timing and movement settings. These effects leave desktop clicks alone. They depend on the effect files declared in the scene; the app cannot infer which parts of an ordinary picture should move.
 

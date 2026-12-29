@@ -115,7 +115,7 @@ try MainActor.assumeIsolated {
     desktop.window.ignoresMouseEvents
       && desktop.window.level.rawValue < Int(CGWindowLevelForKey(.desktopIconWindow)))
   precondition(
-    desktop.window.contentView!.layer!.sublayers!.first!.animation(forKey: "sprites") != nil)
+    desktop.sceneRoot!.sublayers!.first!.animation(forKey: "sprites") != nil)
   desktop.close()
   let url = root.appendingPathComponent("test.mp4")
   try movie(url)
@@ -245,6 +245,8 @@ try MainActor.assumeIsolated {
   let preferences = UserDefaults(suiteName: suite)!
   defer { preferences.removePersistentDomain(forName: suite) }
   let controller = App(defaults: preferences, showDesktops: false)
+  // The original package was intentionally damaged by a parser check above.
+  try testAppearance(project, preferences)
   controller.configureMenu()
   let menu = controller.settingsMenu
   controller.menuNeedsUpdate(menu)
@@ -296,6 +298,7 @@ try MainActor.assumeIsolated {
     throw Failure("Web title: \(web.web?.title ?? "-"); video loops: \(video.looper!.loopCount)")
   }
   print("Hidden desktop window, WebKit and H.264 loop checks passed")
+  testMediaAppearance(video, web)
   web.setWebInput(motion: true, clicks: false)
   precondition(web.window.ignoresMouseEvents && web.timer != nil)
   web.updatePointer(CGPoint(x: screen.frame.midX, y: screen.frame.midY))

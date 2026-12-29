@@ -12,6 +12,11 @@ func testRibbon() throws {
   let style = RibbonStyle(
     settings: settings, overrides: ["size": 2, "colorn": "0.5 0.5 1"],
     scale: 0.5, gain: 2, count: 32, rate: 30)
+  let recoloured = RibbonStyle(
+    settings: settings, overrides: [:], scale: 2, gain: 3, count: 32, rate: 30,
+    colour: .init(r: 0, g: 0.5, b: 1))
+  precondition(recoloured.first == SIMD3(0, 0.5, 1) && recoloured.last == recoloured.first)
+  precondition(recoloured.size == SIMD2(repeating: 32) && recoloured.gain == 3)
   precondition(style.opacity(age: 0) == 0 && style.opacity(age: 0.1) == 1)
   precondition(abs(style.opacity(age: 0.625) - 0.5) < 0.001)
   var ribbon = Ribbon(style, lifetime: 1)

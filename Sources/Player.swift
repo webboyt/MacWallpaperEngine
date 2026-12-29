@@ -4,8 +4,31 @@ import ServiceManagement
 import SwiftUI
 import WebKit
 
-private final class WallpaperBrowser: WKWebView {
+private final class WallpaperBrowser: WKWebView, WKNavigationDelegate {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  var framing = Appearance.Framing()
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { applyFraming() }
+
+  // Keep the responsive viewport intact. CSS transforms also map native clicks
+  // through WebKit's hit testing. Only bounded numbers cross into the page.
+  func applyFraming() {
+    let script = """
+      globalThis.wallpaperFrameStyle?.remove();
+      if (sx !== 1 || sy !== 1 || x !== 0 || y !== 0) {
+        const style = document.createElement('style');
+        style.textContent = `:root { scale: ${sx} ${sy} !important; translate: ${x}vw ${-y}vh !important; transform-origin: center !important; }`;
+        document.documentElement.append(style);
+        globalThis.wallpaperFrameStyle = style;
+      }
+      """
+    callAsyncJavaScript(
+      script,
+      arguments: [
+        "sx": framing.scaleX, "sy": framing.scaleY,
+        "x": framing.x, "y": framing.y,
+      ], in: nil, in: .defaultClient, completionHandler: nil)
+  }
 }
 
 @MainActor
@@ -20,7 +43,11 @@ final class Desktop {
   var trails = [CAEmitterLayer]()
   private var scripts = [ScriptLayer]()
   let overlays = SceneOverlays()
-  private var sceneRoot: CALayer?
+  private(set) var sceneRoot: CALayer?
+  private var reframe: ((Appearance.Framing) -> Void)?
+  private var video: AVPlayerLayer?
+  private var videoSize: NSKeyValueObservation?
+  private(set) var appearance: Appearance
   private var clockTimer: Timer?
   private let startTime = CACurrentMediaTime()
   weak var audio: SceneAudio?
@@ -29,7 +56,11 @@ final class Desktop {
   private let frame: CGRect
   private let normalLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
 
-  init(_ screen: NSScreen, _ content: Project.Content, show: Bool = true, fitScene: Bool = false) {
+  init(
+    _ screen: NSScreen, _ content: Project.Content, show: Bool = true, fitScene: Bool = false,
+    appearance: Appearance = .init()
+  ) {
+    self.appearance = appearance
     let rect = screen.frame
     frame = rect
     window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -43,6 +74,7 @@ final class Desktop {
     let view = window.contentView!
     view.wantsLayer = true
     let root = view.layer!
+    if appearance.colours != .init() { view.contentFilters = appearance.colours.filters() }
     switch content {
     case .video(let file):
       let queue = AVQueuePlayer()
@@ -50,9 +82,13 @@ final class Desktop {
       player = queue
       looper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: file))
       let video = AVPlayerLayer(player: queue)
-      video.frame = root.bounds
-      video.videoGravity = .resizeAspectFill
+      self.video = video
       root.addSublayer(video)
+      layoutVideo()
+      videoSize = queue.observe(\.currentItem?.presentationSize, options: [.new]) {
+        [weak self] _, _ in
+        Task { @MainActor in self?.layoutVideo() }
+      }
       queue.play()
     case .web(let file, let folder, let properties):
       let config = WKWebViewConfiguration()
@@ -70,38 +106,59 @@ final class Desktop {
           WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
       }
       let browser = WallpaperBrowser(frame: view.bounds, configuration: config)
+      browser.framing = appearance.framing
+      browser.navigationDelegate = browser
       browser.autoresizingMask = [.width, .height]
       view.addSubview(browser)
       browser.loadFileURL(file, allowingReadAccessTo: folder)
       web = browser
     case .scene(let scene):
-      let canvas: CALayer
-      if fitScene {
-        let factor = min(rect.width / scene.size.width, rect.height / scene.size.height)
-        canvas = CALayer()
-        canvas.bounds.size = CGSize(
-          width: scene.size.width * factor, height: scene.size.height * factor)
-        canvas.position = CGPoint(x: root.bounds.midX, y: root.bounds.midY)
-        canvas.masksToBounds = true
-        root.addSublayer(canvas)
-      } else {
-        canvas = root
+      let canvas = CALayer()
+      let framing = appearance.framing
+      let layout =
+        framing.layout == .automatic ? (fitScene ? Appearance.Layout.fit : .fill) : framing.layout
+      let fit = min(rect.width / scene.size.width, rect.height / scene.size.height)
+      let size = CGSize(width: scene.size.width * fit, height: scene.size.height * fit)
+      canvas.bounds.size =
+        layout == .fill && !framing.needsFullCanvas
+        ? rect.size : size
+      var stretch = CGSize(width: 1, height: 1)
+      if layout == .stretch {
+        stretch = CGSize(width: rect.width / size.width, height: rect.height / size.height)
+      } else if layout == .centre {
+        stretch = CGSize(width: 1 / fit, height: 1 / fit)
+      } else if layout == .fill && canvas.bounds.size != rect.size {
+        let fill = max(rect.width / size.width, rect.height / size.height)
+        stretch = CGSize(width: fill, height: fill)
       }
+      canvas.masksToBounds = true
+      root.addSublayer(canvas)
       sceneRoot = canvas
       moving = scene.render(
-        in: canvas, surfaces: &surfaces, trails: &trails, scripts: &scripts, overlays: overlays)
-      if !overlays.clocks.isEmpty {
-        // NSScreen coordinates are global. The fitted canvas may also be
-        // offset from this display's origin by the letterbox bars.
-        let visible = screen.visibleFrame.offsetBy(dx: -rect.minX, dy: -rect.minY)
-        let insets = screen.safeAreaInsets
-        let safe = CGRect(
-          x: insets.left, y: insets.bottom,
-          width: rect.width - insets.left - insets.right,
-          height: rect.height - insets.top - insets.bottom
-        ).intersection(visible)
+        in: canvas, surfaces: &surfaces, trails: &trails, scripts: &scripts, overlays: overlays,
+        motion: appearance.motion)
+      let visible = screen.visibleFrame.offsetBy(dx: -rect.minX, dy: -rect.minY)
+      let insets = screen.safeAreaInsets
+      let safe = CGRect(
+        x: insets.left, y: insets.bottom,
+        width: rect.width - insets.left - insets.right,
+        height: rect.height - insets.top - insets.bottom
+      ).intersection(visible)
+      let clocks = overlays.clocks.map { ($0, $0.layer.position, $0.layer.affineTransform()) }
+      reframe = { frame in
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        frame.place(canvas, in: root.bounds, stretch: stretch)
         let area = canvas.bounds.intersection(canvas.convert(safe, from: root))
-        for clock in overlays.clocks { clock.keepVisible(in: area) }
+        for (clock, position, transform) in clocks {
+          clock.layer.position = position
+          clock.layer.setAffineTransform(transform)
+          clock.keepVisible(in: area)
+        }
+        CATransaction.commit()
+      }
+      reframe?(framing)
+      if !overlays.clocks.isEmpty {
         clockTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
           MainActor.assumeIsolated {
             CATransaction.begin()
@@ -121,6 +178,47 @@ final class Desktop {
     if show { window.orderFrontRegardless() }
   }
 
+  private func layoutVideo() {
+    guard let video, let bounds = window.contentView?.bounds else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    let framing = appearance.framing
+    let size = player?.currentItem?.presentationSize ?? .zero
+    let original = size.width > 0 && size.height > 0
+    let layout = framing.layout
+    video.videoGravity =
+      layout == .stretch ? .resize : layout == .fit ? .resizeAspect : .resizeAspectFill
+    video.bounds.size = bounds.size
+    if original && layout == .centre {
+      video.bounds.size = size
+    } else if original && (layout == .fill || layout == .automatic) {
+      let scale = max(bounds.width / size.width, bounds.height / size.height)
+      video.bounds.size = CGSize(width: size.width * scale, height: size.height * scale)
+    }
+    framing.place(video, in: bounds)
+    CATransaction.commit()
+  }
+
+  func preview(_ next: Appearance) {
+    let previous = appearance
+    appearance = next
+    if previous.colours != next.colours {
+      window.contentView?.contentFilters = next.colours.filters()
+    }
+    if previous.motion.effects != next.motion.effects {
+      for surface in surfaces { surface.update(next.motion, from: previous.motion) }
+    }
+    if previous.framing != next.framing {
+      reframe?(next.framing)
+      layoutVideo()
+      if let browser = web as? WallpaperBrowser {
+        lastPointer = nil
+        browser.framing = next.framing
+        browser.applyFraming()
+      }
+    }
+  }
+
   static func normalized(_ mouse: CGPoint, in rect: CGRect) -> CGPoint? {
     guard rect.contains(mouse) else { return nil }
     return CGPoint(x: (mouse.x - rect.minX) / rect.width, y: (mouse.y - rect.minY) / rect.height)
@@ -133,8 +231,20 @@ final class Desktop {
   }
 
   func updatePointer(_ mouse: CGPoint) {
-    let area = sceneRoot?.frame.offsetBy(dx: frame.minX, dy: frame.minY) ?? frame
-    let point = Self.normalized(mouse, in: area)
+    let area = sceneRoot?.bounds ?? CGRect(origin: .zero, size: frame.size)
+    var local =
+      frame.contains(mouse) ? CGPoint(x: mouse.x - frame.minX, y: mouse.y - frame.minY) : nil
+    if let canvas = sceneRoot {
+      local = local.map { canvas.convert($0, from: canvas.superlayer) }
+    } else if web != nil {
+      let f = appearance.framing
+      local = local.map {
+        CGPoint(
+          x: area.midX + ($0.x - area.midX - f.x * area.width / 100) / f.scaleX,
+          y: area.midY + ($0.y - area.midY - f.y * area.height / 100) / f.scaleY)
+      }
+    }
+    let point = local.flatMap { Self.normalized($0, in: area) }
     if let root = sceneRoot {
       let local = point.map { CGPoint(x: $0.x * area.width, y: $0.y * area.height) }
       if !scripts.isEmpty || overlays.trailCount > 0 {
@@ -146,21 +256,27 @@ final class Desktop {
         for ribbon in overlays.ribbons { ribbon.update(local, time: time) }
         CATransaction.commit()
       }
-      let levels = audio?.levels ?? SceneAudio.Levels()
+      var levels = audio?.levels ?? SceneAudio.Levels()
+      let gain = Float(appearance.motion.sensitivity)
+      levels.overall = min(1, levels.overall * gain)
+      for i in 0..<16 { levels.bands[i] = min(1, levels.bands[i] * gain) }
       for surface in surfaces { surface.draw(mouse: local, root: root, levels: levels) }
     }
     guard point != lastPointer else { return }
     if let web {
       guard timer?.isValid == true, window.ignoresMouseEvents else { return }
-      guard let point else {
+      guard let point, let viewport = Self.normalized(mouse, in: frame) else {
         lastPointer = nil
         return
       }
       guard !sendingMove, !web.isLoading, web.url?.isFileURL == true else { return }
       sendingMove = true
+      // WebKit hit-tests the transformed page. Canvas listeners still need
+      // the corresponding position in the wallpaper's original coordinates.
       let script = """
         const x = \(point.x) * innerWidth, y = Math.min(innerHeight - 1, \(1 - point.y) * innerHeight);
-        const target = document.elementFromPoint(x, y) || document;
+        const target = document.elementFromPoint(\(viewport.x) * innerWidth,
+          Math.min(innerHeight - 1, \(1 - viewport.y) * innerHeight)) || document;
         const options = {clientX:x, clientY:y, bubbles:true, view:window, pointerType:"mouse", isPrimary:true};
         target.dispatchEvent(new PointerEvent("pointermove", options));
         target.dispatchEvent(new MouseEvent("mousemove", options));
@@ -211,11 +327,13 @@ final class Desktop {
     overlays.ribbons.removeAll()
     overlays.ropes.removeAll()
     sceneRoot = nil
+    reframe = nil
     for surface in surfaces { surface.stop() }
     surfaces.removeAll()
     scripts.removeAll()
     for trail in trails { trail.removeFromSuperlayer() }
     trails.removeAll()
+    videoSize?.invalidate()
     player?.pause()
     looper?.disableLooping()
     web?.stopLoading()
@@ -231,6 +349,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     title: "Fit Entire Scene", action: #selector(toggleSceneFit), keyEquivalent: "")
   private let propertiesItem = NSMenuItem(
     title: "Wallpaper Settings…", action: #selector(editProperties), keyEquivalent: "")
+  private let customiseItem = NSMenuItem(
+    title: "Customise Wallpaper…", action: #selector(customiseCurrent), keyEquivalent: "")
+  private var appearanceWindow: NSWindow?
+  private var pendingPreview: Task<Void, Never>?
   private let motionItem = NSMenuItem(
     title: "Share Pointer Movement with Web Wallpaper",
     action: #selector(toggleMotion), keyEquivalent: "")
@@ -289,7 +411,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     action("Browse Wallpapers…", #selector(browse), "b")
     action("Open Wallpaper…", #selector(choose), "o")
     action("Play Aurora Demo", #selector(playDemo))
-    for item in [propertiesItem, fitItem, motionItem, clickItem, audioItem] {
+    for item in [customiseItem, propertiesItem, fitItem, motionItem, clickItem, audioItem] {
       item.target = self
       item.isHidden = true
       menu.addItem(item)
@@ -331,7 +453,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     alert.messageText = "Mac Wallpaper Engine · GPL-3.0-only"
     alert.informativeText = """
       Based on linux-wallpaperengine © Almamu and contributors.
-      AI-generated macOS port modified 2026-12-28.
+      AI-generated macOS port modified 2026-12-29.
 
       You may modify and redistribute this software under GNU GPL version 3. It comes without warranty to the extent permitted by law.
       """
@@ -365,7 +487,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if libraryWindow == nil {
       let view = LibraryView(
         library: library, settingsMenu: settingsMenu, apply: { [weak self] in self?.open($0) },
-        stop: { [weak self] in self?.stop() })
+        stop: { [weak self] in self?.stop() },
+        customise: { [weak self] url in
+          guard let self else { return }
+          if self.library.active == Wallpaper.key(url) {
+            self.customiseCurrent()
+          } else {
+            self.open(url, edits: nil, customise: true)
+          }
+        })
       let window = NSWindow(contentViewController: NSHostingController(rootView: view))
       window.title = "Mac Wallpaper Engine"
       window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -504,6 +634,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc func playDemo() { if let demo { open(demo) } }
   @objc func quit() { NSApp.terminate(nil) }
   @objc func stop() {
+    closeAppearance()
     stopAudio()
     motion = false
     loading?.cancel()
@@ -535,13 +666,66 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func open(_ url: URL) { open(url, edits: nil) }
 
+  private func closeAppearance() {
+    pendingPreview?.cancel()
+    pendingPreview = nil
+    appearanceWindow?.close()
+    appearanceWindow = nil
+  }
+
+  @objc private func customiseCurrent() {
+    guard let project else { return }
+    if appearanceWindow?.isVisible != true {
+      let draft = AppearanceDraft(project: project, defaults: defaults) { [weak self] appearance in
+        self?.applyAppearance(appearance, to: project.source)
+      }
+      let editor = AppearanceEditor(
+        draft: draft, library: library, defaults: defaults,
+        creatorSettings: { [weak self] in self?.editProperties() },
+        done: { [weak self] in self?.appearanceWindow?.close() })
+      let window = NSWindow(contentViewController: NSHostingController(rootView: editor))
+      window.title = "Customise Wallpaper"
+      window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+      window.isReleasedWhenClosed = false
+      window.setContentSize(NSSize(width: 490, height: 590))
+      window.center()
+      window.setFrameAutosaveName("WallpaperCustomisation")
+      appearanceWindow = window
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    appearanceWindow?.deminiaturize(nil)
+    appearanceWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  func applyAppearance(_ appearance: Appearance, to source: URL) {
+    guard let project, project.source == source, appearance.valid else { return }
+    appearance.save(source, in: defaults)
+    pendingPreview?.cancel()
+    if case .scene = project.content, let current = desktops.first?.appearance,
+      appearance.motion.requiresRebuild(from: current.motion)
+        || current.framing.layout != appearance.framing.layout
+        || (current.framing.needsFullCanvas != appearance.framing.needsFullCanvas
+          && (current.framing.layout == .fill || current.framing.layout == .automatic))
+    {
+      // Coalesce scene layout and emitter edits. Reuse the decoded project,
+      // including its GPU textures, and keep any audio opt-in for this session.
+      pendingPreview = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+        guard self?.project?.source == source else { return }
+        self?.refresh()
+      }
+    } else {
+      for desktop in desktops { desktop.preview(appearance) }
+    }
+  }
+
   @objc private func toggleSceneFit() {
     guard case .scene = project?.content else { return }
     defaults.set(!defaults.bool(forKey: "fitEntireScene"), forKey: "fitEntireScene")
     refresh()
   }
 
-  func open(_ url: URL, edits: JSON?) {
+  func open(_ url: URL, edits: JSON?, customise: Bool = false) {
     loading?.cancel()
     let key = Project.settingsKey(url)
     let saved = edits ?? defaults.dictionary(forKey: key) ?? [:]
@@ -560,6 +744,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
           else { throw Failure("This movie format isn’t playable by AVFoundation. Try H.264 MP4.") }
         }
         guard !Task.isCancelled else { return }
+        let reopen = edits != nil && appearanceWindow?.isVisible == true && project?.source == url
+        closeAppearance()
         motion = false
         stopAudio()
         project = next
@@ -577,6 +763,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         defaults.set(url.path, forKey: "lastWallpaper")
         refresh()
+        if customise || reopen { customiseCurrent() }
       } catch {
         guard !Task.isCancelled else { return }
         if project == nil { defaults.removeObject(forKey: "lastWallpaper") }
@@ -601,6 +788,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc func refresh() {
+    pendingPreview?.cancel()
+    pendingPreview = nil
     clickTimeout?.cancel()
     clickTimeout = nil
     NSObject.cancelPreviousPerformRequests(
@@ -610,17 +799,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let fit = defaults.bool(forKey: "fitEntireScene")
     fitItem.state = fit ? .on : .off
     fitItem.isHidden = true
+    customiseItem.isHidden = project == nil
     if let project {
+      let appearance = Appearance.load(project.source, from: defaults)
       desktops = NSScreen.screens.map {
-        Desktop($0, project.content, show: showDesktops, fitScene: fit)
+        Desktop($0, project.content, show: showDesktops, fitScene: fit, appearance: appearance)
       }
+      fitItem.isHidden = appearance.framing.layout != .automatic
     }
     for desktop in desktops { desktop.audio = audio }
     propertiesItem.isHidden = project?.settings.fields.isEmpty ?? true
     audioItem.isHidden = true
     if case .scene(let scene) = project?.content {
-      fitItem.isHidden = false
       audioItem.isHidden = !scene.items.contains { $0.effects?.reactive == true }
+    } else {
+      fitItem.isHidden = true
     }
     updateWebInput()
   }

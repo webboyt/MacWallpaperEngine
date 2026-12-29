@@ -18,7 +18,7 @@ struct RibbonStyle {
 
   init(
     settings: JSON, overrides: JSON, scale: CGFloat, gain: CGFloat, count: Int, rate: CGFloat,
-    general: JSON? = nil
+    general: JSON? = nil, colour: Appearance.RGB? = nil
   ) {
     let initial = settings["initializer"] as? [JSON] ?? []
     func bounds(_ name: String, _ fallback: CGFloat) -> SIMD2<Float> {
@@ -36,8 +36,9 @@ struct RibbonStyle {
       return SIMD3(Float(c[0] / divisor), Float(c[1] / divisor), Float(c[2] / divisor))
     }
     let tint = rgb(overrides["colorn"] ?? overrides["color"])
-    first = tint * rgb(colors?["min"] ?? colors?["max"])
-    last = tint * rgb(colors?["max"] ?? colors?["min"])
+    let fixed = colour.map { SIMD3(Float($0.r), Float($0.g), Float($0.b)) }
+    first = fixed ?? tint * rgb(colors?["min"] ?? colors?["max"])
+    last = fixed ?? tint * rgb(colors?["max"] ?? colors?["min"])
     alpha = bounds("alpharandom", 1) * Float(number(overrides["alpha"], 1, 0...1))
     let op = (settings["operator"] as? [JSON])?.first { $0["name"] as? String == "alphafade" }
     fade = SIMD2(

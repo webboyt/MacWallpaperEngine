@@ -172,7 +172,8 @@ struct ParticleGroup {
   // above the screen, so populate the entire fall path from the first frame.
   @MainActor
   private func rainStrip(
-    in root: CALayer, source: CGPoint, width: CGFloat, distance: CGFloat, cell: CAEmitterCell
+    in root: CALayer, source: CGPoint, width: CGFloat, distance: CGFloat, cell: CAEmitterCell,
+    motion: Appearance.Motion
   ) {
     guard distance > 0, width > 0, cell.birthRate > 0, let streak = Self.streak,
       let ctx = CGContext(
@@ -185,7 +186,8 @@ struct ParticleGroup {
     for _ in 0..<count {
       let rect = CGRect(
         x: CGFloat.random(in: 0...766), y: CGFloat.random(in: 0..<1536),
-        width: CGFloat.random(in: 1.2...2.4), height: CGFloat.random(in: 48...140))
+        width: CGFloat.random(in: 1.2...2.4) * motion.size,
+        height: CGFloat.random(in: 48...140) * motion.size)
       ctx.setAlpha(CGFloat.random(in: 0.4...1))
       ctx.draw(streak, in: rect)
       if rect.maxY > 1536 { ctx.draw(streak, in: rect.offsetBy(dx: 0, dy: -1536)) }
@@ -213,7 +215,8 @@ struct ParticleGroup {
     let fall = CABasicAnimation(keyPath: "position.y")
     fall.fromValue = strip.position.y
     fall.toValue = strip.position.y - distance
-    fall.duration = max(0.25, Double(distance / cell.velocity))
+    fall.duration = max(0.25, Double(distance / cell.velocity) / max(0.001, motion.speed))
+    if motion.speed == 0 { fall.speed = 0 }
     fall.timingFunction = CAMediaTimingFunction(name: .linear)
     fall.repeatCount = .infinity
     strip.add(fall, forKey: "downpour")
@@ -225,7 +228,8 @@ struct ParticleGroup {
   @MainActor
   func render(
     in root: CALayer, size: CGSize, scale: CGFloat, trails: inout [CAEmitterLayer],
-    remaining: inout Int, overlays: SceneOverlays? = nil, general: JSON? = nil
+    remaining: inout Int, overlays: SceneOverlays? = nil, general: JSON? = nil,
+    motion: Appearance.Motion = .init()
   ) {
     let override = object["instanceoverride"] as? JSON ?? [:]
     let initial = settings["initializer"] as? [JSON] ?? []
@@ -246,6 +250,8 @@ struct ParticleGroup {
     let trail = (settings["renderer"] as? [JSON])?.first { $0["name"] as? String == "spritetrail" }
     for spec in emitters where remaining > 0 {
       let linked = tracks(spec)
+      let isRope = linked && rope
+      if isRope ? !motion.trails : motion.density == 0 { continue }
       let layer = CAEmitterLayer()
       layer.frame = root.bounds
       if additive {
@@ -272,9 +278,10 @@ struct ParticleGroup {
           number(settings["maxcount"], 128, 1...512)
             * number(override["count"], 1, 0...4)))
       guard count > 0 else { continue }
-      let rate = min(
+      let baseRate = min(
         CGFloat(count) / lifetime,
         number(spec["rate"], 30, 0...512) * number(override["rate"], 1, 0...10))
+      let rate = isRope ? baseRate : min(CGFloat(remaining) / lifetime, baseRate * motion.density)
       cell.birthRate = Float(rate)
       let budget = max(1, Int(ceil(rate * lifetime)))
       remaining -= budget
@@ -284,26 +291,31 @@ struct ParticleGroup {
       let vy = (maximum[1] + minimum[1]) / 2
       let falling = sprite == nil && (trail != nil || downpour) && vy < -abs(vx)
       let verticalScale = min(10, abs(zoom[1])) * scale
-      let speed = (falling ? verticalScale : factor) * number(override["speed"], 1, 0...10)
+      let speed =
+        (falling ? verticalScale : factor) * number(override["speed"], 1, 0...10)
+        * (downpour ? 1 : motion.speed)
       cell.velocity = min(10000, hypot(vx, vy) * speed)
       cell.velocityRange = min(
         5000, hypot(maximum[0] - minimum[0], maximum[1] - minimum[1]) * speed / 2)
       cell.emissionLongitude = atan2(vy, vx) + vector(object["angles"], [0, 0, 0])[2]
       cell.emissionRange = cell.velocity == 0 ? .pi * 2 : 0.1
-      cell.xAcceleration = gravity[0] * factor
-      cell.yAcceleration = gravity[1] * factor
+      cell.xAcceleration = gravity[0] * factor * motion.speed * motion.speed
+      cell.yAcceleration = gravity[1] * factor * motion.speed * motion.speed
       let width = min(
-        sprite == nil ? 64 : 512, radius * factor * number(override["size"], 1, 0...10))
+        sprite == nil ? 64 : 512,
+        radius * factor * number(override["size"], 1, 0...10)
+          * (isRope ? motion.thickness : motion.size))
       if linked, rope, let overlays {
         guard rate > 0, width > 0, overlays.trailCount < 8 else {
           continue
         }
-        let duration = min(4, lifetime * number(override["lifetime"], 1, 0...10))
+        let duration = min(4, lifetime * number(override["lifetime"], 1, 0...10) * motion.lifetime)
         guard duration > 0 else { continue }
         if let ribbon {
           let style = RibbonStyle(
-            settings: settings, overrides: override, scale: factor,
-            gain: overbright, count: count, rate: rate, general: general)
+            settings: settings, overrides: override, scale: factor * motion.thickness,
+            gain: overbright * motion.glow, count: count, rate: rate, general: general,
+            colour: motion.colour)
           overlays.ribbons.append(
             RibbonSurface(
               in: root, material: ribbon, style: style,
@@ -314,7 +326,9 @@ struct ParticleGroup {
           PointerRope(
             in: root, width: width * 0.28,
             lifetime: duration,
-            color: color, gain: overbright, additive: additive))
+            color: motion.colour.map { CGColor(red: $0.r, green: $0.g, blue: $0.b, alpha: alpha) }
+              ?? color,
+            gain: overbright * motion.glow, additive: additive))
         continue
       }
       if downpour && (!falling || cell.velocity == 0 || layer.emitterSize.width == 0) {
@@ -333,7 +347,8 @@ struct ParticleGroup {
           cell.color = color.copy(alpha: alpha * 0.22)
         }
         rainStrip(
-          in: root, source: source, width: layer.emitterSize.width, distance: distance, cell: cell)
+          in: root, source: source, width: layer.emitterSize.width, distance: distance, cell: cell,
+          motion: motion)
         continue
       } else if falling, let trail, let streak = Self.streak {
         // The authored exposure can be much shorter than a display frame.

@@ -56,7 +56,9 @@ func testParticles(_ assets: Assets) throws {
   precondition(onlyParticles.items.isEmpty && onlyParticles.particles.count == 1)
   precondition(Compatibility.analyze(["objects": [obj]], assets).status == .partial)
   let description: JSON = [
-    "objects": [["image": "models/test.json"], obj, ["light": "point", "color": "1 0 0"]]
+    // Keep both sizes below the missing-sprite cap, even on a large desktop.
+    "general": ["orthogonalprojection": ["width": 4096, "height": 4096]],
+    "objects": [["image": "models/test.json"], obj, ["light": "point", "color": "1 0 0"]],
   ]
   let scene = try Scene(description, assets)
   let report = Compatibility.analyze(description, assets)
@@ -70,7 +72,22 @@ func testParticles(_ assets: Assets) throws {
   precondition(layer.birthRate == 1 && abs(layer.emitterPosition.x - screen.frame.width / 2) < 1)
   desktop.updatePointer(CGPoint(x: screen.frame.maxX + 10, y: screen.frame.midY))
   precondition(layer.birthRate == 0)
-  precondition(desktop.window.contentView?.layer?.sublayers?.last is CAGradientLayer)
+  precondition(desktop.sceneRoot?.sublayers?.last is CAGradientLayer)
+  var appearance = Appearance()
+  appearance.motion.density = 0.5
+  appearance.motion.size = 2
+  appearance.framing.flipX = true
+  let edited = Desktop(screen, .scene(scene), show: false, appearance: appearance)
+  edited.updatePointer(CGPoint(x: screen.frame.minX + screen.frame.width / 4, y: screen.frame.midY))
+  let adjusted = edited.trails[0]
+  precondition(adjusted.emitterCells?.first?.birthRate == 6)
+  precondition(adjusted.emitterCells!.first!.scale == 2 * layer.emitterCells!.first!.scale)
+  precondition(abs(adjusted.emitterPosition.x - screen.frame.width * 0.75) < 1)
+  appearance.framing.zoom = 0.25
+  edited.preview(appearance)
+  edited.updatePointer(CGPoint(x: screen.frame.minX + screen.frame.width / 4, y: screen.frame.midY))
+  precondition(adjusted.birthRate == 0)
+  edited.close()
   desktop.close()
   precondition(layer.superlayer == nil && desktop.timer?.isValid == false)
   print("Particles, mouse-linked emission, radial light and cleanup passed")
@@ -138,7 +155,7 @@ private func testRain(_ assets: Assets) throws {
   precondition(scene.skipped == 1 && scene.particles[1]?.count == 1)
   let desktop = Desktop(NSScreen.main!, .scene(scene), show: false)
   defer { desktop.close() }
-  let emitter = desktop.window.contentView!.layer!.sublayers!.last as! CAEmitterLayer
+  let emitter = desktop.sceneRoot!.sublayers!.last as! CAEmitterLayer
   let cell = emitter.emitterCells![0]
   let sprite = cell.contents as! CGImage
   precondition(sprite.height >= 16 * sprite.width && cell.birthRate == 25)

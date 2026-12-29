@@ -22,13 +22,14 @@ struct SceneEffect {
   ]
   let name: String
   let kind: Kind
+  let slot: Int
   let mask: String?
   let detail: String?
   let reactive: Bool
   let frequencies: ClosedRange<Int>?
   let parameters: [SIMD4<Float>]
 
-  init?(_ effect: JSON, assets: Assets? = nil) {
+  init?(_ effect: JSON, assets: Assets? = nil, slot: Int = 0) {
     guard value(effect["visible"]) as? Bool != false,
       let file = effect["file"] as? String
     else { return nil }
@@ -37,6 +38,7 @@ struct SceneEffect {
       let kind = Self.builtins[String(path[1])]
     else { return nil }
     self.kind = kind
+    self.slot = slot
     name = String(path[1])
     let passes = effect["passes"] as? [JSON] ?? []
     reactive = passes.contains {
@@ -184,6 +186,9 @@ struct SceneEffect {
 private let effectSource = """
   #include <metal_stdlib>
   using namespace metal;
+  float2 turn(float2 v, float radians) {
+    return v*cos(radians) + float2(-v.y,v.x)*sin(radians);
+  }
   float2 gaze(float tick) {
     return sin(1.9f*tick) + sin(2.5f*tick+float2(1,2));
   }
@@ -220,6 +225,7 @@ private let effectSource = """
     float2 ripple = float2(0);
     for (int i = int(frame.y) - 1; i >= 0; --i) {
       float4 a = params[i*5], b = params[i*5+1], c = params[i*5+2], d = params[i*5+3];
+      if (a.x == 0) continue;
       float audio = saturate(frame.w * params[i*5+4].x);
       float2 map = a.w > 0 ? masks[i].sample(linearSampler, uv).rg : float2(1);
       float weight = map.r, amp = clamp(a.y, -3.0f, 3.0f), t = frame.x*a.z*6.283185f + d.w;
@@ -292,13 +298,14 @@ private let effectSource = """
           if (params[i*5+4].z > 0) {
             if (weight == 0) break;
             float2 scroll = float2(axis.y,axis.x)*b.z*b.z*frame.x;
-            float drift = a.z*a.z*frame.x;
+            float2 drift = turn(float2(a.z*a.z*frame.x),params[i*5+4].w);
             float2 tile = float2(frame.z,b.w)*c.z;
             float3 n = normals[i].sample(repeatSampler,(uv+scroll+drift)*tile).rgb*2-1;
             n.xy += normals[i].sample(repeatSampler,(uv*1.333f+scroll-drift)*tile).rg*2-1;
             warped += n.xy * (amp*amp/max(0.0001f,length(n)));
           } else {
-            warped += 0.025f*amp*float2(sin(v.y*42+t+sin(v.x*17-t)),cos(v.x*31-t+sin(v.y*37+t)));
+            float2 delta = float2(sin(v.y*42+t+sin(v.x*17-t)),cos(v.x*31-t+sin(v.y*37+t)));
+            warped += 0.025f*amp*turn(delta,params[i*5+4].w);
           }
           break;
         }
@@ -308,7 +315,7 @@ private let effectSource = """
           break;
         }
         case \(SceneEffect.Kind.flow.rawValue): {
-          float2 flow = a.w > 0 ? map*2-1 : axis;
+          float2 flow = a.w > 0 ? turn(map*2-1,params[i*5+4].w) : axis;
           weight = 1;
           warped += flow*amp*0.025f*sin(t+dot(uv,axis)*d.z*6);
           break;
@@ -345,7 +352,7 @@ private let effectSource = """
       }
       if (is_null_texture(field) && params[i*5+4].y != 0 && touches[0].z < 1.0f) {
         bool explicitRipple = int(a.x) == \(SceneEffect.Kind.cursorRipple.rawValue);
-        bool forceMask = params[i*5+4].w > 0;
+        bool forceMask = explicitRipple && params[i*5+4].w > 0;
         bool flowMask = int(a.x) == \(SceneEffect.Kind.flow.rawValue) && a.w > 0;
         float coverage = forceMask ? 1-weight : weight;
         if (flowMask) coverage = saturate(length(map*2-1)*8);
@@ -440,11 +447,28 @@ final class EffectGPU: Sendable {
 
 // Textures are fully uploaded before publication and are read-only on every render queue.
 struct EffectStack: @unchecked Sendable {
+  struct Control: Identifiable, Sendable {
+    let id: String
+    let kind: SceneEffect.Kind
+    let reactive: Bool
+    let mapped: Bool
+    let layer: Int
+    var title: String {
+      switch kind {
+      case .cursorRipple: return "Cursor ripples"
+      case .iris: return "Eye movement"
+      case .foliage: return "Foliage sway"
+      case .rays: return "Light shafts"
+      default: return String(describing: kind).capitalized
+      }
+    }
+  }
+  private(set) var controls = [Control]()
   let gpu: EffectGPU
   private let source: MTLTexture
   private let masks: [MTLTexture]
   private let normals: [MTLTexture]
-  private let parameters: [SIMD4<Float>]
+  private var parameters: [SIMD4<Float>]
   private let pulseBands: [Int: ClosedRange<Int>]
   let interactive: Bool
   let rippleInterval: Float?
@@ -457,7 +481,7 @@ struct EffectStack: @unchecked Sendable {
 
   init?(
     _ object: JSON, image: CGImage, assets: Assets, budget: Int = 256 << 20, general: JSON? = nil,
-    puppet path: String? = nil
+    puppet path: String? = nil, layer: Int = 0
   ) {
     let definitions = object["effects"] as? [JSON] ?? []
     // An explicit pointer pass, even if disabled, owns the interaction switch.
@@ -466,17 +490,21 @@ struct EffectStack: @unchecked Sendable {
         == "effects/cursorripple/effect.json"
     }
     var effects = Array(
-      definitions.lazy.compactMap { SceneEffect($0, assets: assets) }.prefix(SceneEffect.limit))
+      definitions.enumerated().lazy.compactMap {
+        SceneEffect($0.element, assets: assets, slot: $0.offset)
+      }.prefix(SceneEffect.limit))
     if value(general?["bloom"]) as? Bool == true {
       let constants: JSON = [
         "strength": number(general?["bloomstrength"], 1),
         "threshold": number(general?["bloomthreshold"], 0.65),
         "color": general?["bloomtint"] ?? "1 1 1",
       ]
-      if let bloom = SceneEffect([
-        "file": "effects/bloom/effect.json",
-        "passes": [["constantshadervalues": constants]],
-      ]) {
+      if let bloom = SceneEffect(
+        [
+          "file": "effects/bloom/effect.json",
+          "passes": [["constantshadervalues": constants]],
+        ], slot: -1)
+      {
         effects.append(bloom)
       }
     }
@@ -524,6 +552,10 @@ struct EffectStack: @unchecked Sendable {
       } else {
         normals.append(source)
       }
+      controls.append(
+        Control(
+          id: "\(layer):\(effect.slot):\(effect.name)", kind: effect.kind,
+          reactive: effect.reactive, mapped: params[params.count - 1].z > 0, layer: layer))
       reactive = reactive || effect.reactive
       let noiseMotion =
         effect.kind == .pulse && effect.parameters[1].w != 0 && effect.parameters[4].x != 0
@@ -554,6 +586,56 @@ struct EffectStack: @unchecked Sendable {
     self.reactive = reactive
     self.animated = animated || interactive || renderer != nil
     bytes = used
+  }
+
+  // Copy only the uniforms. The original stack and all project textures remain
+  // unchanged, so resetting or dragging a slider never compounds adjustments.
+  func adjusted(_ motion: Appearance.Motion) -> Self {
+    guard !motion.effects.isEmpty else { return self }
+    var result = self
+    for (index, control) in controls.enumerated() {
+      guard let edit = motion.effects[control.id] else { continue }
+      let i = index * 5
+      guard edit.enabled else {
+        result.parameters[i].x = 0
+        continue
+      }
+      let strength = Float(edit.strength)
+      let speed = Float(edit.speed)
+      let angle = Float(edit.direction) * .pi / 180
+      switch control.kind {
+      case .cursorRipple:
+        result.parameters[i + 4].y *= strength
+        result.parameters[i + 1].y *= speed
+        result.parameters[i + 1].z *= Float(edit.decay)
+        result.parameters[i + 2].z *= Float(edit.size)
+      case .bloom, .rays:
+        result.parameters[i].y *= strength
+        result.parameters[i + 1].w = min(1, max(0, parameters[i + 1].w + Float(edit.threshold)))
+      case .iris:
+        result.parameters[i + 2].z *= strength
+        result.parameters[i + 2].w *= strength
+        result.parameters[i].z *= speed
+      case .pulse where control.reactive:
+        result.parameters[i + 4].x *= strength
+      case .spin, .transform:
+        result.parameters[i + 1].y += angle
+        result.parameters[i].z *= speed
+      default:
+        let squared = control.kind == .foliage || (control.kind == .water && control.mapped)
+        result.parameters[i].y *= squared ? sqrt(strength) : strength
+        result.parameters[i].z *= control.kind == .water && control.mapped ? sqrt(speed) : speed
+        if control.kind == .water {
+          result.parameters[i + 1].z *= control.mapped ? sqrt(speed) : speed
+        }
+        if [.water, .waves, .flow, .foliage, .scroll].contains(control.kind) {
+          result.parameters[i + 1].x += angle
+        }
+        if control.kind == .water || control.kind == .flow { result.parameters[i + 4].w = angle }
+        if control.kind == .pulse { result.parameters[i + 4].x *= speed }
+      }
+    }
+    return result
   }
 
   func makeField() -> RippleField? {
@@ -627,8 +709,10 @@ struct DrawableSource: @unchecked Sendable {
 // One drawable at a time per layer. Never wait for a drawable on AppKit's thread.
 @MainActor
 final class EffectSurface {
-  private let stack: EffectStack
-  private let field: RippleField?
+  private let original: EffectStack
+  private var stack: EffectStack
+  private var field: RippleField?
+  private var revision = 0
   private let surface = CAMetalLayer()
   private let fallback: CGImage
   private let start = CACurrentMediaTime()
@@ -642,9 +726,10 @@ final class EffectSurface {
   private static let worker = DispatchQueue(
     label: "local.macwallpaperengine.effects", qos: .userInitiated)
 
-  init(_ stack: EffectStack, parent: CALayer, image: CGImage) {
-    self.stack = stack
-    field = stack.makeField()
+  init(_ stack: EffectStack, parent: CALayer, image: CGImage, motion: Appearance.Motion = .init()) {
+    original = stack
+    self.stack = stack.adjusted(motion)
+    field = self.stack.makeField()
     fallback = image
     surface.device = stack.gpu.device
     surface.pixelFormat = .bgra8Unorm
@@ -658,6 +743,20 @@ final class EffectSurface {
       height: max(1, (size.height * scale).rounded()))
     surface.maximumDrawableCount = 2
     parent.addSublayer(surface)
+  }
+
+  func update(_ motion: Appearance.Motion, from previous: Appearance.Motion) {
+    let changed = original.controls.filter { motion.effects[$0.id] != previous.effects[$0.id] }
+    guard !changed.isEmpty else { return }
+    stack = original.adjusted(motion)
+    if changed.contains(where: { $0.kind == .cursorRipple }) {
+      field = stack.makeField()
+      previousRipples.removeAll()
+      ripple.z = -2
+      lastMouse = nil
+    }
+    revision += 1
+    rendered = false
   }
 
   func draw(mouse: CGPoint?, root: CALayer, levels: SceneAudio.Levels = SceneAudio.Levels()) {
@@ -690,7 +789,7 @@ final class EffectSurface {
     let cursor = uv.map { SIMD2(Float($0.x), Float(1 - $0.y)) }
     busy = true
     let source = DrawableSource(surface)
-    Self.worker.async { [weak self, source, stack, field] in
+    Self.worker.async { [weak self, source, stack, field, revision] in
       guard let drawable = source.next(),
         let command = stack.encode(
           to: drawable.texture, time: time, touch: touch, level: levels.overall, cursor: cursor,
@@ -709,6 +808,7 @@ final class EffectSurface {
             self.stop()
             return
           }
+          guard self.revision == revision else { return }
           self.rendered = true
           self.lastLevels = levels
           if self.surface.superlayer?.contents != nil {

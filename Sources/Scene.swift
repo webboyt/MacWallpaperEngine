@@ -267,7 +267,7 @@ struct Scene {
     var groupCount = 0
     var clockCount = 0
     var scriptBudget = 128
-    for object in scene["objects"] as? [JSON] ?? [] {
+    for (index, object) in (scene["objects"] as? [JSON] ?? []).enumerated() {
       var scripts = [String: SceneScript]()
       if object["image"] is String {
         for key in SceneScript.keys where scriptBudget > 0 {
@@ -309,7 +309,7 @@ struct Scene {
           texture.duration == 0
           ? EffectStack(
             object, image: texture.images[0], assets: assets, budget: effectBudget,
-            general: general, puppet: base.puppet)
+            general: general, puppet: base.puppet, layer: index)
           : nil
         effectBudget -= effects?.bytes ?? 0
         items.append(Item(texture: texture, object: object, effects: effects, scripts: scripts))
@@ -330,7 +330,7 @@ struct Scene {
   @MainActor
   func render(
     in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer],
-    scripts: inout [ScriptLayer], overlays: SceneOverlays
+    scripts: inout [ScriptLayer], overlays: SceneOverlays, motion: Appearance.Motion = .init()
   )
     -> [(CALayer, CGPoint, CGPoint)]
   {
@@ -341,7 +341,7 @@ struct Scene {
       for particle in particles[index] ?? [] {
         particle.render(
           in: root, size: size, scale: scale, trails: &trails, remaining: &remaining,
-          overlays: overlays, general: general)
+          overlays: overlays, general: general, motion: motion)
       }
       for clock in clocks[index] ?? [] {
         overlays.clocks.append(ClockLayer(clock, in: root, size: size, scale: scale))
@@ -377,9 +377,11 @@ struct Scene {
       }
       root.addSublayer(layer)
       if let effects = item.effects {
-        surfaces.append(EffectSurface(effects, parent: layer, image: image))
+        surfaces.append(EffectSurface(effects, parent: layer, image: image, motion: motion))
       }
-      let depth = Self.mouseDepth(obj, general: general)
+      var depth = Self.mouseDepth(obj, general: general)
+      depth.x *= motion.parallax
+      depth.y *= motion.parallax
       if !item.scripts.isEmpty {
         scripts.append(
           ScriptLayer(

@@ -134,6 +134,26 @@ func testEffects(_ assets: Assets) throws {
   let normalA = try render(mappedStack, 0)
   let normalB = try render(mappedStack, 0.38)
   precondition(normalA != normalB && normalA.prefix(32) == normalB.prefix(32))
+  let key = mappedStack.controls[0].id
+  var custom = Appearance.Motion()
+  custom.effects[key] = .init(enabled: false)
+  let hidden = try render(mappedStack.adjusted(custom), 0.38)
+  precondition(hidden == silent && hidden != normalB)
+  custom.effects[key] = .init(speed: 0)
+  let frozen = try render(mappedStack.adjusted(custom), 0.38)
+  precondition(frozen == normalA)
+  custom.effects[key] = .init(strength: 2)
+  let stronger = try render(mappedStack.adjusted(custom), 0.38)
+  let restored = try render(mappedStack, 0.38)
+  precondition(stronger != normalB && restored == normalB)
+  let repeated = EffectStack(["effects": [mapped, mapped]], image: source, assets: assets)!
+  precondition(repeated.controls[0].id != repeated.controls[1].id)
+  custom.effects[key] = .init(enabled: false)
+  let onlySecond = try render(repeated.adjusted(custom), 0.38)
+  precondition(onlySecond == normalB)
+  custom.effects[key] = .init(direction: 90)
+  let rotated = try render(mappedStack.adjusted(custom), 0.38)
+  precondition(rotated != normalB)
   // A clamped coverage texture and a tiling normal can appear in either order.
   // Use arbitrary names outside the usual mask and effect directories.
   let coverage = assets.root.appendingPathComponent("materials/edge.tex")
@@ -365,11 +385,19 @@ func testEffects(_ assets: Assets) throws {
     )
     var animated = 0
     let stacks = scene.items.compactMap(\.effects)
+    var edits = Appearance()
+    for control in stacks.flatMap(\.controls) {
+      precondition(edits.motion.effects[control.id] == nil)
+      edits.motion.effects[control.id] = .init(strength: 0.6, speed: 1.3)
+    }
+    let preset = try Appearance.decode(edits.encoded())
+    precondition(preset == edits)
     for stack in stacks {
       if try render(stack, 0) != render(stack, 0.41) { animated += 1 }
+      if !stack.controls.isEmpty { _ = try render(stack.adjusted(preset.motion), 0.41) }
     }
     print(
-      "\(folder.lastPathComponent): \(stacks.count) Metal layers, \(animated) changed between frames"
+      "\(folder.lastPathComponent): \(stacks.count) Metal layers, \(animated) changed between frames, \(edits.motion.effects.count) adjusted effects"
     )
     if stacks.contains(where: \.animated) {
       precondition(animated > 0)

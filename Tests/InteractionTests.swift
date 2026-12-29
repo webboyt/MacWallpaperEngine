@@ -123,14 +123,37 @@ func testInteraction(_ assets: Assets) throws {
   precondition(fitted.masksToBounds && defaults.bool(forKey: "fitEntireScene"))
   precondition(app.settingsMenu.item(withTitle: "Wallpaper Settings…")?.isHidden == false)
   precondition(app.desktops.first?.timer?.isValid == true)
+  let customise = app.settingsMenu.item(withTitle: "Customise Wallpaper…")!
+  precondition(!customise.isHidden)
+  let previous = app.desktops[0]
+  var tweaks = Appearance()
+  tweaks.colours.hue = 60
+  tweaks.framing.flipY = true
+  app.applyAppearance(tweaks, to: rootURL)
+  precondition(app.desktops[0] === previous && fitted.affineTransform().d == -1)
+  precondition(app.desktops.allSatisfy { $0.appearance == tweaks })
+  tweaks.framing.layout = .stretch
+  app.applyAppearance(tweaks, to: rootURL)
+  let until = Date().addingTimeInterval(2)
+  while app.desktops[0] === previous && Date() < until {
+    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+  }
+  precondition(app.desktops[0] !== previous && previous.timer?.isValid == false)
+  precondition(app.settingsMenu.item(at: fit)?.isHidden == true)
   app.stop()
+  precondition(customise.isHidden)
   app.open(manifest)
   waitForLoad()
   precondition(app.project?.settings.values["mode"] as? String == "2")
+  precondition(app.desktops.first?.appearance == tweaks)
+  app.applyAppearance(.init(), to: rootURL)
+  precondition(app.desktops.first?.appearance == tweaks)
+  app.applyAppearance(.init(), to: manifest)
   app.stop()
   app.open(rootURL, edits: [:])
   waitForLoad()
   precondition(app.project?.settings.values["mode"] as? String == "1")
+  precondition(app.desktops.first?.appearance == .init())
   precondition(defaults.object(forKey: Project.settingsKey(rootURL)) == nil)
   app.stop()
   let web = assets.root.appendingPathComponent("custom-web")
@@ -199,15 +222,17 @@ private func testOverlays(_ assets: Assets) throws {
   precondition(
     desktop.overlays.clocks.count == 1 && desktop.overlays.ribbons.count == 1
       && desktop.trails.isEmpty)
+  let fallback = CALayer()
+  fallback.frame = desktop.sceneRoot!.bounds
   let line = PointerRope(
-    in: desktop.window.contentView!.layer!, width: 6, lifetime: 1,
+    in: fallback, width: 6, lifetime: 1,
     color: CGColor(red: 1, green: 1, blue: 1, alpha: 1), gain: 1, additive: false)
   let clockLayer = desktop.overlays.clocks[0].layer
   let bounds = clockLayer.path!.boundingBoxOfPath
   precondition(
     abs(bounds.midX - clockLayer.bounds.midX) < 0.1
       && abs(bounds.midY - clockLayer.bounds.midY) < 0.1)
-  let strokes = desktop.window.contentView!.layer!.sublayers!.flatMap { $0.sublayers ?? [] }
+  let strokes = fallback.sublayers!.flatMap { $0.sublayers ?? [] }
     .compactMap { $0 as? CAShapeLayer }
   line.update(CGPoint(x: 10, y: 10), time: 0)
   line.update(CGPoint(x: 210, y: 90), time: 0.1)
