@@ -42,7 +42,7 @@ $(BIN): Sources/*.swift $(OBJECTS) Info.plist Aurora.html Makefile .build/AppIco
 	touch $(APP)
 
 test: $(BIN)
-	$(SWIFT) -Onone -g $(filter-out Sources/main.swift,$(wildcard Sources/*.swift)) Tests/main.swift $(OBJECTS) -o .build/tests
+	$(SWIFT) -Onone -g $(filter-out Sources/main.swift,$(wildcard Sources/*.swift)) Tests/*.swift $(OBJECTS) -o .build/tests
 	.build/tests
 
 clean:

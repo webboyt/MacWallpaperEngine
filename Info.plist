@@ -8,5 +8,6 @@
 <key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
+<key>NSAudioCaptureUsageDescription</key><string>Use system audio levels to animate the current scene when you enable audio reactivity.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

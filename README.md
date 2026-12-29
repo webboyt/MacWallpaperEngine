@@ -4,7 +4,7 @@
 
 A partial Apple Silicon port of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine). Runs local wallpapers in click-through windows behind desktop icons. The same project plays on every connected display, cropped to fill. Quitting reveals your usual macOS wallpaper.
 
-**License: [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`).** This independent adaptation was modified on **2026-12-28**. Original linux-wallpaperengine code © Almamu and contributors. See [NOTICE](NOTICE) for credits and changes. This software comes **without warranty**, to the extent permitted by law.
+**License: [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`).** This independent adaptation was modified on **2026-12-29**. Original linux-wallpaperengine code © Almamu and contributors. See [NOTICE](NOTICE) for credits and changes. This software comes **without warranty**, to the extent permitted by law.
 
 ## Run
 
@@ -19,6 +19,25 @@ Choose **Hide Menu Bar Icon** to hide the icon while your wallpaper keeps playin
 Use **Open Wallpaper…** to switch, **Stop Wallpaper** to clear the selection, or **Quit** to exit and remember the selection for next launch. When your Mac or display wakes, playback restarts automatically on each connected display. Keep the original files in place.
 
 Choose **Launch at Login** in the menu bar to start the app and restore your wallpaper when you sign in. Approve it in System Settings if prompted. A checkmark means it’s enabled. Choose it again to turn it off. With no wallpaper selected, the app starts quietly in the menu bar.
+
+### Performance and pause
+
+Open **Performance…** in the menu bar or library gear menu. Changes apply to all wallpapers and save automatically on this Mac. They leave the wallpaper’s colours, layout and effect settings alone.
+
+| Profile | Plugged in | On battery |
+| --- | --- | --- |
+| Balanced (default) | 30 FPS | 30 FPS |
+| Battery Saver | 24 FPS | 15 FPS |
+| High Quality | Display refresh rate | 60 FPS |
+| Custom | 15, 24, 30, 60 or display rate | Same choices, set independently |
+
+These are targets for Metal scene updates, SceneScript and pointer sampling, capped at each display’s maximum refresh rate. Movies, web pages and Core Animation (including sprites and particle emitters) have their own timing. All three presets limit updates to 15 FPS in macOS Low Power Mode. You can disable that limit or enable **Pause on battery**.
+
+Use **Pause Wallpaper** and **Resume Wallpaper** for a manual pause. Sleep, screen lock and switching away from your login session also pause playback. Playback resumes when all pause conditions clear. A manual pause survives wake and clears when you stop, choose a wallpaper or quit.
+
+By default, a full-screen window pauses only the display it covers. The app checks window bounds, level, opacity and process ID after window or Space changes. It captures no screen images for this check. Detection is approximate: some games or transparent windows may behave differently. Turn off full-screen pausing in **Performance…** if needed.
+
+Pausing ends temporary web clicks. Web wallpapers unload and show a still image when available, then reload on resume. Unsaved page state can be lost. Opted-in system audio capture stops while all displays are paused and resumes with playback for the same wallpaper.
 
 ## Download from Steam Workshop
 
@@ -39,13 +58,50 @@ The downloader doesn’t expand collections or include the commercial shared ass
 
 ## Compatibility
 
+Click the status under a wallpaper for details, or use **Any status** to filter the library. **Compatible** means the checks found no known blockers. **Partial** means some layers or effects may be missing. **Unsupported** means the app found a playback blocker. **Unknown** includes pending checks, unreadable metadata and third-party web projects, whose scripts the library never runs. Scene checks inspect metadata and texture references without decoding every texture. They cannot guarantee the final appearance.
+
+**Wallpaper Settings…** appears in the menu bar and library gear menu while a scene or web project with supported controls is playing. Change switches, sliders, menus, colours or text and choose **Apply**. The app reloads the wallpaper and saves changes locally by project path after a successful load. **Reset to Defaults** reloads the original settings. Reloading turns off optional web input and system audio. Project files stay unchanged. Web wallpapers receive these values, so avoid entering sensitive information. File and directory pickers, conditional control layouts and some effect settings are unsupported.
+
+### Customise a wallpaper
+
+Select a trusted wallpaper in the library and click **Play & Customise…**. This starts playback, including scripts in web projects. For a running wallpaper choose **Customise…** in the library or **Customise Wallpaper…** in the app menu. Watch the desktop while you move a slider or type a value. Changes save automatically for that wallpaper on this Mac.
+
+- **Colour** adjusts hue, saturation, brightness, contrast, gamma, warmth, grayscale and tint across the whole wallpaper. **Copy Colours To…** replaces only the colour settings of the library items you select, without starting them.
+- **Position** adjusts zoom, offsets and flips. Scenes and movies also offer Fill, Fit, Stretch and Centre. Default follows **Fit Entire Scene** for scenes and fills the display for movies. Web pages use the display as their viewport; a page’s own styles can interfere with transforms.
+- **Effects** appears for scenes. Expand a supported effect to adjust it, or turn it off. Depending on the scene, you can change bloom, water movement, cursor trails, particles, parallax and audio sensitivity. Multipliers start at 1×. Effects hidden by creator settings or skipped by the renderer have no controls. Some changes, such as particle size or scene layout, restart scene animation. Audio capture stays opt-in.
+
+The reset arrow restores one value. **Revert** restores the adjustments from when the window opened. **Reset All** removes the app’s adjustments for this wallpaper. Use **Creator Settings…** separately for controls supplied by the author.
+
+**Presets** saves named adjustments locally. **Export Current…** writes a JSON file; **Import & Apply…** applies one immediately. Use **Save As…** to keep the imported preset in the menu. Presets exclude project files, creator settings and permissions. Individual effects match by layer, effect position and type, so they may differ between scenes.
+
+### Playback support
+
+For a trusted web wallpaper, open the menu bar or library gear menu:
+
+- **Share Pointer Movement with Web Wallpaper** forwards pointer positions on each display, even over other apps. This is off by default and resets when you stop or switch wallpapers. Pages can send data over the network. Synthetic mouse and pointer events may not trigger every interaction.
+- **Enable Web Clicks for 30 Seconds** places the web wallpaper above desktop icons, below regular windows. Choose **Disable Web Clicks** to restore icons early. Try Aurora: movement shifts the stars and clicking regenerates them.
+
 | Type | Support |
 | --- | --- |
 | Video | Muted looping with AVFoundation. H.264 MP4 is the safest choice. Formats requiring a separate codec may fail. |
-| Web | Local HTML, CSS and JavaScript in WebKit. Supplies default `applyUserProperties` values on load. No audio spectrum, media integration or mouse clicks. |
-| Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation and approximate mouse parallax. Supports raw RGBA, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
+| Web | Local HTML, CSS and JavaScript in WebKit. Supplies saved or default `applyUserProperties` values on load. Optional mouse movement and clicks. No audio spectrum or media integration. |
+| Scene | Experimental. Reads loose files, `scene.pkg` and `gifscene.pkg`. Draws the first material texture per image layer, with position, scale, rotation, opacity, sprite animation, approximate mouse parallax and selected Metal effects. Supports raw RGBA, R8/RG88 masks, ImageIO images, BC1/2/3/7 and raw LZ4 compression. |
 
-Scenes can look static or incomplete. There is no Linux shader pipeline, SceneScript, particle simulation, puppet animation, 3D geometry, embedded video texture playback, text rendering, shared game asset library or effects stack. The menu shows the count of skipped objects; effects within drawn layers are omitted without incrementing that count. Projects with no drawable images return an error.
+**Scene framing:** Scenes fill each display by default, cropping the edges when the aspect ratios differ. Choose **Fit Entire Scene** in the menu bar or library gear menu to show the whole composition without stretching. This preference applies to scenes using the Default layout. Empty space appears as black bars.
+
+**Animated scenes:** On static image layers, Metal approximates recognized water ripples, waves, flow, foliage sway, swing, breathing, flame flicker, shake, distortion, spin, scrolling and texture transforms. A water ripple pass can use its packaged normal map. Move the pointer over water to create ripples. A separate cursor ripple effect can simulate wakes that spread, reflect off masked boundaries and decay on each display. Masked iris effects use the scene’s timing and movement settings. These effects leave desktop clicks alone. They depend on the effect files declared in the scene; the app cannot infer which parts of an ordinary picture should move.
+
+**SceneScript (experimental):** Image layers can use simple `init`, `update`, `applyUserProperties`, `cursorEnter`, `cursorLeave` and `cursorMove` handlers for opacity, visibility, position, scale and rotation. The native interpreter accepts a limited set of arithmetic, comparisons, simple branches, vector expressions, time, cursor coordinates and numeric user properties. Hover uses the layer bounds on each display and leaves desktop clicks alone. Unsupported scripts keep the authored property value. General JavaScript, imports, shared state, media callbacks and script-driven audio processing are unavailable. Library checks parse metadata without running handlers.
+
+**Clock layers:** The player recognizes a common SceneScript clock format with 12/24-hour and seconds options. It displays the Mac’s local time using the project font when available, without installing it. Clocks near cropped edges move inward to stay clear of the menu bar, notch and Dock on each display. Text layers requiring custom effects and other text scripts are skipped.
+
+**Particles and lighting:** Scenes can emit particles from boxes and circles or follow the pointer on each display. Ordinary additive sprites use screen blending. Small missing sprites generally fall back to soft dots. Large missing sprites are skipped when no suitable fallback applies. The renderer estimates downpours from emitter spread, rate, lifetime and velocity. Scrolling streaks follow the scene’s rotation and particle motion, which may differ from rain painted into the background. Other refractive particles are skipped to avoid displaying their masks as solid shapes. Metal draws pointer ropes as curved ribbons using the scene’s particle sizes, colours, brightness and fade times. Missing trail textures use a soft profile. Lighting includes approximate radial lights, light shafts, pulse effects and bloom on individual image layers.
+
+**React to System Audio…** appears in the menu bar and library gear menu when a loaded scene has an eligible audio-driven effect. Pulse effects use a selection of 16 approximate frequency bands from other apps. Other supported effects use overall volume. macOS may request Screen & System Audio Recording permission. The app uses ScreenCaptureKit with an audio output only. It processes samples locally, saves no audio, reads no screen frames or microphone input, and sends no audio data to web wallpapers. Select the command again to disable it. Switching or stopping the wallpaper also turns it off. Separate stereo channels, custom spectrum visualizers and playback of scene music are unsupported.
+
+**2D puppet animation:** The app can play one visible animation layer on a single skinned mesh with up to 128 bones. It supports a subset of MDLV 13–23 files with 52- or 80-byte vertices. Newer animation sections require the selected clip to be first. Unsupported rigs fall back to the image. Physics, inverse kinematics, clipping groups, multiple blended clips and additional effects on skinned layers are unavailable.
+
+The library marks approximations **Partial**. The renderer combines up to eight recognized effects per layer, uses one mask or flow map per effect, and skips effects with unreadable masks. It defaults to 30 frames per second and limits each output surface to 2,560 pixels on its longest side. Effects on animated sprites, custom shaders, 3D geometry, embedded video textures, general text rendering and commercial shared assets remain unsupported. Scenes can still look static or incomplete. The menu counts skipped objects, not individual effects. Projects with no drawable layers return an error.
 
 ## Build and test
 
@@ -68,7 +124,7 @@ open build/MacWallpaperEngine.app
 
 `scripts/release.sh` performs a clean build and creates `build/MacWallpaperEngine-arm64.zip` and `build/MacWallpaperEngine-source.tar.gz` alongside the app. For an incremental app-only build, run `./scripts/build.sh`. Both scripts initialize the upstream submodule if needed and check the bundled icon, architecture and signature. The icon is generated from `Artwork/Logo.svg`. Plain `make` still builds a development copy at the repository root.
 
-The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement, Spaces, or real Workshop content.
+The build signs locally with an ad hoc signature. No Homebrew packages or nested upstream submodules are needed. `make test` requires a logged-in graphical session with Metal. It generates temporary package and video fixtures, compares offscreen Metal frames and masks, checks malformed input, decodes LZ4 and BC1, and exercises Core Animation, WebKit and video looping in hidden windows. It doesn't test visible desktop placement or Spaces. To check a local scene that should animate, pass its folder to `.build/tests` after `make test`. This optional check expects a `scene.json` entry. It checks additive sprite transparency and compares animated Metal frames. Scenes without animated Metal layers must have a particle group.
 
 To launch with a path, or with an already installed Workshop ID in `~/Library/Application Support/Steam/steamapps/workshop/content/431960`, run one of these while the app is closed:
 

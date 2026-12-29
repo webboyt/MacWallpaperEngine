@@ -3,7 +3,7 @@
 <title>Aurora</title>
 <style>
 body { margin:0; overflow:hidden; background:linear-gradient(#02071d,#14274c 68%,#3b4562); }
-canvas { display:block; width:100vw; height:100vh }
+canvas { display:block; width:100vw; height:100vh; transition:transform .15s ease-out }
 body::before, body::after {
   content:""; position:absolute; inset:-40%; mix-blend-mode:screen;
   background:radial-gradient(ellipse 48% 31% at 50% 25%,transparent 60%,#2154b350 78%,#38ffcc96 90%,transparent 100%);
@@ -27,4 +27,8 @@ function paint(){
   }
 }
 onresize=paint;paint();
+onmousemove=({clientX:x,clientY:y})=>{
+  canvas.style.transform=`translate(${(x/innerWidth-.5)*24}px,${(y/innerHeight-.5)*24}px)`;
+};
+onclick=paint;
 </script>

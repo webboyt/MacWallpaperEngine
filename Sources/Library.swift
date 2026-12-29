@@ -10,6 +10,7 @@ struct Wallpaper: Identifiable {
   var tags = ""
   var demo = false
   var workshopID: UInt64?
+  var compatibility = Compatibility(status: .unknown, note: "Checking local files…")
   var id: String { url.path }
 
   static func key(_ url: URL) -> String {
@@ -164,6 +165,21 @@ final class Library: ObservableObject {
       issues = result.issues
       revision += 1
       loading = false
+      var pending: [(Int, Compatibility)] = []
+      var lastUpdate = Date()
+      for index in items.indices {
+        guard !Task.isCancelled else { return }
+        let report = await Compatibility.inspect(items[index])
+        guard !Task.isCancelled else { return }
+        pending.append((index, report))
+        if index == items.count - 1 || Date().timeIntervalSince(lastUpdate) >= 0.2 {
+          var updated = items
+          for (i, result) in pending { updated[i].compatibility = result }
+          items = updated
+          pending.removeAll()
+          lastUpdate = Date()
+        }
+      }
     }
   }
 
@@ -224,8 +240,10 @@ struct LibraryView: View {
   let settingsMenu: NSMenu
   let apply: (URL) -> Void
   let stop: () -> Void
+  var customise: (URL) -> Void = { _ in }
   @State private var query = ""
   @State private var filter = "All"
+  @State private var compatibility: Compatibility.Status?
   @State private var selection: String?
   @State private var showWorkshop = false
 
@@ -273,12 +291,18 @@ struct LibraryView: View {
         .accessibilityLabel("App Settings")
         .help("App settings and menu bar icon")
       }
-      HStack(spacing: 20) {
+      HStack(spacing: 10) {
         Picker("Filter", selection: $filter) {
           ForEach(["All", "Favorites", "Subscribed", "Video", "Scene", "Web"], id: \.self) {
             Text($0)
           }
         }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        Picker("Compatibility", selection: $compatibility) {
+          Text("Any status").tag(nil as Compatibility.Status?)
+          ForEach(Compatibility.Status.allCases, id: \.self) { status in
+            Text(status.rawValue).tag(Optional(status))
+          }
+        }.labelsHidden().fixedSize().help("Filter by compatibility")
         Spacer()
         HStack {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -324,6 +348,7 @@ struct LibraryView: View {
             favorite ? .pink : .secondary)
         }.buttonStyle(.plain).help(favorite ? "Remove from favorites" : "Add to favorites")
       }
+      CompatibilityBadge(report: item.compatibility)
     }
     .contentShape(Rectangle())
     .onTapGesture(count: 2) {
@@ -333,6 +358,7 @@ struct LibraryView: View {
     .onTapGesture { selection = item.id }
     .contextMenu {
       Button("Set Wallpaper") { apply(item.url) }
+      Button(library.active == item.id ? "Customise…" : "Play & Customise…") { customise(item.url) }
       Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
     }
   }
@@ -340,6 +366,7 @@ struct LibraryView: View {
   var body: some View {
     let subscribed = Set(library.subscriptions.map(\.id))
     let visible = library.items.filter { item in
+      if let compatibility, item.compatibility.status != compatibility { return false }
       if filter == "Subscribed" && !subscribed.contains(item.workshopID ?? 0) { return false }
       return item.matches(
         query, filter: filter == "Subscribed" ? "All" : filter, favorites: library.favorites)
@@ -362,9 +389,9 @@ struct LibraryView: View {
           }
           if !library.loading && visible.isEmpty {
             Text(
-              filter == "Subscribed" && query.isEmpty
+              filter == "Subscribed" && query.isEmpty && compatibility == nil
                 ? "Choose Workshop → Sync Subscriptions to find and download subscribed wallpapers."
-                : filter == "Favorites" && query.isEmpty
+                : filter == "Favorites" && query.isEmpty && compatibility == nil
                   ? "Click a heart to save a favorite." : "No matching wallpapers."
             )
             .frame(maxWidth: .infinity).padding(.vertical, 60)
@@ -382,6 +409,15 @@ struct LibraryView: View {
         .lineLimit(1).font(.headline)
         Spacer()
         if library.active != nil { Button("Stop Wallpaper", action: stop) }
+        if let item = selected ?? library.items.first(where: { $0.id == library.active }) {
+          Button {
+            customise(item.url)
+          } label: {
+            Label(
+              library.active == item.id ? "Customise…" : "Play & Customise…",
+              systemImage: "slider.horizontal.3")
+          }
+        }
         Button("Set Wallpaper") { if let selected { apply(selected.url) } }
           .buttonStyle(.borderedProminent).disabled(selected == nil)
       }.padding(18)

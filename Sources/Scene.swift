@@ -7,6 +7,10 @@ import Metal
 private struct Reader {
   let data: Data
   var offset = 0
+  mutating func skip(_ n: Int) throws {
+    guard n <= data.count - offset else { throw Failure("Truncated texture.") }
+    offset += n
+  }
   mutating func take(_ n: Int) throws -> Data {
     guard n <= data.count - offset else { throw Failure("Truncated texture.") }
     defer { offset += n }
@@ -22,6 +26,12 @@ private struct Reader {
   }
   mutating func tag() throws -> String {
     String(decoding: try take(9).prefix(8), as: UTF8.self)
+  }
+  mutating func textureHeader() throws -> (format: Int, flags: Int) {
+    guard try tag() == "TEXV0005", try tag() == "TEXI0001" else {
+      throw Failure("Unknown TEX header.")
+    }
+    return try (int(), int())
   }
 }
 
@@ -88,6 +98,12 @@ struct Texture {
   var times: [NSNumber] = []
   var duration = 0.0
 
+  static func clampsUVs(_ path: String, in assets: Assets) throws -> Bool {
+    var reader = Reader(data: try assets.header(path, length: 26))
+    // Upstream TextureFlags_ClampUVs and TextureFlags_ClampUVsBorder.
+    return try reader.textureHeader().flags & (2 | 8) != 0
+  }
+
   static func image(_ data: Data, format: Int, width: Int, height: Int) throws -> CGImage {
     if let src = CGImageSourceCreateWithData(data as CFData, nil),
       let image = CGImageSourceCreateImageAtIndex(src, 0, nil)
@@ -95,7 +111,21 @@ struct Texture {
       return image
     }
     var rgba = data
-    if format != 0 {
+    if format == 8 || format == 9 {
+      let channels = format == 8 ? 2 : 1
+      guard data.count == width * height * channels else { throw Failure("Invalid mask pixels.") }
+      rgba = Data(count: width * height * 4)
+      rgba.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+        data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+          for i in 0..<(width * height) {
+            dst[4 * i] = src[channels * i]
+            dst[4 * i + 1] = src[channels * i + channels - 1]
+            dst[4 * i + 2] = src[channels * i]
+            dst[4 * i + 3] = 255
+          }
+        }
+      }
+    } else if format != 0 {
       guard let decoder = BlockDecoder.shared else { throw Failure("BC textures require Metal.") }
       rgba = try decoder.decode(data, format, width, height)
     }
@@ -111,11 +141,7 @@ struct Texture {
 
   init(_ data: Data) throws {
     var r = Reader(data: data)
-    guard try r.tag() == "TEXV0005", try r.tag() == "TEXI0001" else {
-      throw Failure("Unknown TEX header.")
-    }
-    let format = try r.int()
-    let flags = try r.int()
+    let (format, flags) = try r.textureHeader()
     _ = try r.take(8)
     let width = try r.int()
     let height = try r.int()
@@ -130,6 +156,7 @@ struct Texture {
     }
     var budget = 512 << 20
     for _ in 0..<count {
+      try Task.checkCancellation()
       let levels = try r.int()
       guard (1...32).contains(levels) else { throw Failure("Invalid mip count.") }
       for level in 0..<levels {
@@ -138,11 +165,14 @@ struct Texture {
         let compressed = tag == "TEXB0001" ? 0 : try r.int()
         let size = tag == "TEXB0001" ? 0 : try r.int()
         let length = try r.int()
-        var pixels = try r.take(length)
-        if level > 0 { continue }
+        if level > 0 {
+          try r.skip(length)
+          continue
+        }
         guard (1...16384).contains(w), (1...16384).contains(h), w * h * 4 <= budget,
           size <= budget, length > 0
         else { throw Failure("Invalid or oversized texture.") }
+        var pixels = try r.take(length)
         budget -= w * h * 4
         if compressed == 1 {
           guard size > 0 else { throw Failure("Empty compressed texture.") }
@@ -186,8 +216,8 @@ struct Texture {
   }
 }
 
-private func value(_ raw: Any?) -> Any? { (raw as? JSON)?["value"] ?? raw }
-private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
+func value(_ raw: Any?) -> Any? { (raw as? JSON)?["value"] ?? raw }
+func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
   guard let s = value(raw) as? String else { return fallback }
   let numbers = s.split(whereSeparator: \.isWhitespace).compactMap { Double($0) }.map {
     CGFloat($0)
@@ -197,56 +227,138 @@ private func vector(_ raw: Any?, _ fallback: [CGFloat]) -> [CGFloat] {
 }
 
 struct Scene {
+  static func baseTexture(_ model: String, _ assets: Assets, limit: Int = 512 << 20)
+    throws -> (name: String, extraPasses: Bool, shader: String?, puppet: String?)
+  {
+    let definition = try json(assets.read(model, limit: limit))
+    guard let material = definition["material"] as? String,
+      let passes = try json(assets.read(material, limit: limit))["passes"] as? [JSON],
+      let textures = passes.first?["textures"] as? [Any], let first = textures.first,
+      let name = first as? String ?? (first as? JSON)?["name"] as? String
+    else { throw Failure("No base texture for \(model).") }
+    return (
+      name, passes.count > 1 || textures.count > 1, passes.first?["shader"] as? String,
+      definition["puppet"] as? String
+    )
+  }
+
+  static func mouseDepth(_ object: JSON, general: JSON?) -> CGPoint {
+    guard value(general?["cameraparallax"]) as? Bool == true else { return .zero }
+    let amount = value(general?["cameraparallaxamount"]) as? Double ?? 1
+    let influence = value(general?["cameraparallaxmouseinfluence"]) as? Double ?? 1
+    let depth = vector(object["parallaxDepth"], [0, 0])
+    let factor = CGFloat(min(100, max(-100, amount * influence)))
+    return CGPoint(x: depth[0] * factor, y: depth[1] * factor)
+  }
   struct Item {
     let texture: Texture
     let object: JSON
+    let effects: EffectStack?
+    let scripts: [String: SceneScript]
   }
   var items: [Item] = []
+  var particles: [Int: [ParticleGroup]] = [:]
+  var clocks: [Int: [SceneClock]] = [:]
+  var lights: [JSON] = []
   let size: CGSize
-  let parallax: CGFloat
+  let general: JSON?
+  let properties: JSON
   var skipped = 0
 
-  init(_ scene: JSON, _ assets: Assets) throws {
-    let general = scene["general"] as? JSON
+  init(_ scene: JSON, _ assets: Assets, properties: JSON = [:]) throws {
+    self.properties = properties
+    general = scene["general"] as? JSON
     let projection = general?["orthogonalprojection"] as? JSON
-    parallax =
-      value(general?["cameraparallax"]) as? Bool == true
-      ? CGFloat(value(general?["cameraparallaxamount"]) as? Double ?? 1) : 0
     var reason = "No supported image layers."
     var cache: [String: Texture] = [:]
-    for object in scene["objects"] as? [JSON] ?? [] {
-      if value(object["visible"]) as? Bool == false { continue }
+    let uploads = EffectTextures()
+    var effectBudget = 256 << 20
+    var groupCount = 0
+    var clockCount = 0
+    var scriptBudget = 128
+    for (index, object) in (scene["objects"] as? [JSON] ?? []).enumerated() {
+      try Task.checkCancellation()
+      var scripts = [String: SceneScript]()
+      if object["image"] is String {
+        for key in SceneScript.keys where scriptBudget > 0 {
+          if let script = SceneScript(object[key], key: key) {
+            scripts[key] = script
+            scriptBudget -= 1
+          }
+        }
+      }
+      if value(object["visible"]) as? Bool == false && scripts["visible"] == nil { continue }
       guard let model = object["image"] as? String else {
+        if clockCount < 8, let clock = SceneClock(object, assets: assets) {
+          clocks[items.count, default: []].append(clock)
+          clockCount += 1
+          continue
+        }
+        if object["particle"] is String, groupCount < 64,
+          let group = ParticleGroup(object, assets: assets)
+        {
+          groupCount += 1
+          particles[items.count, default: []].append(group)
+          continue
+        }
+        if let light = object["light"], !(light is NSNull), lights.count < 16 {
+          lights.append(object)
+          continue
+        }
         skipped += 1
         continue
       }
       do {
-        guard let material = try json(assets.read(model))["material"] as? String,
-          let passes = try json(assets.read(material))["passes"] as? [JSON],
-          let textures = passes.first?["textures"] as? [Any], let first = textures.first,
-          let name = first as? String ?? (first as? JSON)?["name"] as? String
-        else { throw Failure("No base texture for \(model).") }
+        let base = try Self.baseTexture(model, assets)
+        let name = base.name
         if cache[name] == nil {
-          cache[name] = try Texture(assets.read("materials/\(name).tex"))
+          cache[name] = try autoreleasepool { try Texture(assets.read("materials/\(name).tex")) }
         }
-        items.append(Item(texture: cache[name]!, object: object))
+        let texture = cache[name]!
+        let effects =
+          texture.duration == 0
+          ? EffectStack(
+            object, image: texture.images[0], assets: assets, budget: effectBudget,
+            general: general, puppet: base.puppet, layer: index, textures: uploads)
+          : nil
+        effectBudget -= effects?.bytes ?? 0
+        items.append(Item(texture: texture, object: object, effects: effects, scripts: scripts))
       } catch {
         skipped += 1
         reason = error.localizedDescription
       }
     }
-    guard let base = items.first?.texture.images.first else {
+    let base = items.first?.texture.images.first
+    try Task.checkCancellation()
+    guard base != nil || !particles.isEmpty || !lights.isEmpty || !clocks.isEmpty else {
       throw Failure("Cannot render scene. \(reason)")
     }
     let w = projection?["width"] as? Int ?? 0
     let h = projection?["height"] as? Int ?? 0
-    size = CGSize(width: w > 0 ? w : base.width, height: h > 0 ? h : base.height)
+    size = CGSize(width: w > 0 ? w : base?.width ?? 1920, height: h > 0 ? h : base?.height ?? 1080)
   }
 
-  func render(in root: CALayer) -> [(CALayer, CGPoint, CGPoint)] {
+  @MainActor
+  func render(
+    in root: CALayer, surfaces: inout [EffectSurface], trails: inout [CAEmitterLayer],
+    scripts: inout [ScriptLayer], overlays: SceneOverlays, motion: Appearance.Motion = .init()
+  )
+    -> [(CALayer, CGPoint, CGPoint)]
+  {
     let scale = max(root.bounds.width / size.width, root.bounds.height / size.height)
     var moving: [(CALayer, CGPoint, CGPoint)] = []
-    for item in items {
+    var remaining = 2048
+    for index in 0...items.count {
+      for particle in particles[index] ?? [] {
+        particle.render(
+          in: root, size: size, scale: scale, trails: &trails, remaining: &remaining,
+          overlays: overlays, general: general, motion: motion)
+      }
+      for clock in clocks[index] ?? [] {
+        overlays.clocks.append(ClockLayer(clock, in: root, size: size, scale: scale))
+      }
+      guard index < items.count else { break }
+      let item = items[index]
       let layer = CALayer()
       let obj = item.object
       let texture = item.texture
@@ -275,12 +387,21 @@ struct Scene {
         layer.add(anim, forKey: "sprites")
       }
       root.addSublayer(layer)
-      let depth = vector(obj["parallaxDepth"], [0, 0])
-      if parallax != 0 && (depth[0] != 0 || depth[1] != 0) {
-        moving.append(
-          (layer, layer.position, CGPoint(x: depth[0] * parallax, y: depth[1] * parallax)))
+      if let effects = item.effects {
+        surfaces.append(EffectSurface(effects, parent: layer, image: image, motion: motion))
+      }
+      var depth = Self.mouseDepth(obj, general: general)
+      depth.x *= motion.parallax
+      depth.y *= motion.parallax
+      if !item.scripts.isEmpty {
+        scripts.append(
+          ScriptLayer(
+            layer, item: item, properties: properties, size: size, scale: scale, depth: depth))
+      } else if depth != .zero {
+        moving.append((layer, layer.position, depth))
       }
     }
+    for light in lights { renderLight(light, in: root, size: size, scale: scale) }
     return moving
   }
 }

@@ -50,16 +50,40 @@ final class Assets {
     }
   }
 
-  func read(_ name: String) throws -> Data {
+  func contains(_ name: String) throws -> Bool {
+    let url = try localFile(name, in: root)
+    let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
+    if let entry = entries[key] { return entry.2 > 0 }
+    return FileManager.default.isReadableFile(atPath: url.path)
+  }
+
+  // Inspect texture metadata without loading or decoding a full library asset.
+  func header(_ name: String, length: Int) throws -> Data {
     let url = try localFile(name, in: root)
     let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
     if let (file, start, size) = entries[key] {
-      guard size <= 512 << 20 else { throw Failure("Asset too large: \(name)") }
+      guard size >= length else { throw Failure("Truncated header: \(name)") }
+      try file.seek(toOffset: start)
+      return try file.read(upToCount: length) ?? Data()
+    }
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    return try file.read(upToCount: length) ?? Data()
+  }
+
+  func read(_ name: String, limit: Int = 512 << 20) throws -> Data {
+    let url = try localFile(name, in: root)
+    let key = name.replacingOccurrences(of: "\\", with: "/").lowercased()
+    if let (file, start, size) = entries[key] {
+      guard size <= limit else { throw Failure("Asset too large: \(name)") }
       try file.seek(toOffset: start)
       guard let data = try file.read(upToCount: size), data.count == size else {
         throw Failure("Truncated asset: \(name)")
       }
       return data
+    }
+    guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= limit else {
+      throw Failure("Asset too large: \(name)")
     }
     return try Data(contentsOf: url, options: .mappedIfSafe)
   }
@@ -73,10 +97,19 @@ struct Project {
   }
   let content: Content
   let title: String
+  let settings: WallpaperSettings
+  let source: URL
+  static func settingsKey(_ input: URL) -> String {
+    let url = input.resolvingSymlinksInPath()
+    return "wallpaperSettings."
+      + (url.lastPathComponent.lowercased() == "project.json"
+      ? url.deletingLastPathComponent() : url).path
+  }
   static let workshop = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content/431960")
 
-  init(_ input: URL) throws {
+  init(_ input: URL, overrides: JSON = [:]) throws {
+    source = input
     let url = input.resolvingSymlinksInPath()
     var directory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) else {
@@ -88,24 +121,30 @@ struct Project {
     title = info["title"] as? String ?? url.lastPathComponent
     let ext = url.pathExtension.lowercased()
     let fallback =
-      ["html", "htm"].contains(ext) ? "web" : (["json", "pkg"].contains(ext) ? "scene" : "video")
+      manifest
+      ? "scene"
+      : ["html", "htm"].contains(ext) ? "web" : (["json", "pkg"].contains(ext) ? "scene" : "video")
     let type = (info["type"] as? String)?.lowercased() ?? fallback
     let name =
       info["file"] as? String ?? (ext == "pkg" || manifest ? "scene.json" : url.lastPathComponent)
     let file = try localFile(name, in: root)
     switch type {
     case "video", "web":
+      settings = WallpaperSettings(type == "video" ? [:] : info, overrides: overrides)
       guard FileManager.default.isReadableFile(atPath: file.path) else {
         throw Failure("Missing \(name)")
       }
       if type == "video" {
         content = .video(file)
       } else {
-        content = .web(file, root, (info["general"] as? JSON)?["properties"] as? JSON ?? [:])
+        content = .web(file, root, settings.properties)
       }
     case "scene":
       let assets = try Assets(root)
-      content = .scene(try Scene(json(assets.read(name)), assets))
+      let scene = try json(assets.read(name))
+      settings = WallpaperSettings(info, overrides: overrides, scene: scene)
+      content = .scene(
+        try Scene(settings.resolve(scene), assets, properties: settings.values))
     default: throw Failure("Unsupported wallpaper type: \(type)")
     }
   }
